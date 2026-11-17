@@ -13,11 +13,31 @@ of truth for build details, options, and supported targets.
 | Architecture, loader, or linking | Build and QEMU smoke on affected targets |
 | Shared behavior across architectures | QEMU matrix, with profiles and CPU counts relevant to the change |
 | Documentation or instructions only | Links, examples, factual consistency, and applicable file/skill validation |
+| Rust API documentation | Rustdoc lints and a private-item documentation review |
 
 Select test cases for the behavior being changed. Add focused tests when existing
 checks do not cover it. Formatting-only and documentation-only changes do not
 require new runtime tests. Explain any narrower scope when a full suite is warranted
 but cannot be run.
+
+For Rust API documentation, run this from the repository root for each affected
+crate in the kernel workspace:
+
+```bash
+crate_name=ecraos
+RUSTFLAGS="--cfg ecraos_doc" \
+RUSTDOCFLAGS="-Zunstable-options --enable-index-page --cfg ecraos_doc \
+    -D rustdoc::broken_intra_doc_links -D missing-docs" \
+cargo doc --manifest-path Cargo.toml -p "$crate_name" --no-deps --all-features \
+    --document-private-items
+```
+
+This generates private items and denies missing public-item docs and broken
+intra-doc links. `missing-docs` does not detect undocumented private items, so
+review private items in the generated docs against the source. The same flags and
+options are recorded in `code-and-doc-quality.md`. Use the affected workspace
+manifest and applicable rustdoc flags for crates outside the kernel workspace.
+Markdown links and executable examples still need their own applicable checks.
 
 ## Format and lint
 

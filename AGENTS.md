@@ -37,6 +37,8 @@ at the repository root beside `ecraos/`.
 - Understand the goal and existing implementation before changing code. Keep changes
   focused and use the existing abstractions where they fit.
 - Use semantic address types for memory addresses and document every Rust item.
+- Write documentation around what the reader needs to use or maintain the item. Preserve
+  useful existing text and base technical claims on the implementation.
 - Base verification claims on checks that were actually run.
 
 ## Load instructions for the current work

@@ -15,7 +15,9 @@ description: Use when choosing or writing ecraOS tests, running format, lint, or
 - Test behavior and invariants rather than duplicating implementation details.
   Include relevant boundary and failure cases. Reuse existing test infrastructure.
 - For documentation-only work, check changed links, examples, and factual claims.
-  Run executable examples or documentation tests when the change needs them.
+  Run executable examples or documentation tests when the change needs them. For
+  Rust API documentation changes, also read [the testing guide](references/testing.md)
+  and run its Rust API documentation check, then review private-item coverage.
 
 ## Execute and report
 

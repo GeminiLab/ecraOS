@@ -10,7 +10,7 @@ module-specific or technical-topic rule sets.
 | --- | --- |
 | [AGENTS.md](../../AGENTS.md) | Project map, core agreements, and explicit skill triggers |
 | [ecra-code](../../.agents/skills/ecra-code/SKILL.md) | Implementation and review workflow, with a Rust style reference |
-| [ecra-docs](../../.agents/skills/ecra-docs/SKILL.md) | Doc comments, standalone documents, and examples |
+| [ecra-docs](../../.agents/skills/ecra-docs/SKILL.md) | Documentation workflow, writing reference, and separate evaluation cases |
 | [ecra-verify](../../.agents/skills/ecra-verify/SKILL.md) | Test selection, checks, and evidence, with a build/test reference |
 
 Keep planning lightweight in the root instructions. Add a separate workflow only
@@ -52,3 +52,33 @@ the skill list, restarting if needed.
 The root map provides the current high-level description of the kernel, architecture
 support, loaders, and supporting crates. Extend that description as needed before
 introducing separate instructions for individual subsystems.
+
+## Documentation guidance and evaluation
+
+Keep documentation guidance beside the skill that loads it:
+
+- ecra-docs/SKILL.md provides the workflow and directs writers to its reference.
+- [references/writing.md](../../.agents/skills/ecra-docs/references/writing.md)
+  holds the writing method, selected examples and project conventions.
+- [evals/protocol.md](../../.agents/skills/ecra-docs/evals/protocol.md),
+  [rubric.md](../../.agents/skills/ecra-docs/evals/rubric.md), cases and
+  [results.md](../../.agents/skills/ecra-docs/evals/results.md) are for skill
+  maintenance. Routine documentation work does not load them.
+
+Use observed mistakes to decide whether guidance needs changing. Preserve the
+reader's question, useful hand edits and the technical reason behind a correction,
+without turning a past wording choice into a universal ban. Add examples when
+rules alone leave a recurring decision unclear. Keep each rule authoritative in
+one place.
+
+Before revising writing guidance, freeze independent tasks and their factual
+rubrics, then collect outputs under the current guidance. Keep teaching examples
+separate from evaluation source and answer material. Compare fresh contexts using
+the same tasks and settings. Inspect whether instructions were actually read as
+well as whether the resulting writing improved. Follow the evaluation protocol
+for held-out tasks, repetitions, versioning and limits. Keep negative findings
+and regressions in the record.
+
+A routed-reference evaluation does not test automatic skill discovery or a new
+session's AGENTS.md loading. Check startup loading separately when changing root
+routing. Mechanical checks validate structure and links, not writing quality.
