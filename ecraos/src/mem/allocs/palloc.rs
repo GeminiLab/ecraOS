@@ -15,16 +15,24 @@ use crate::{
 /// The global buddy allocator.
 static BUDDY: SpinNoIrq<BuddyAllocator> = SpinNoIrq::new(BuddyAllocator::new());
 
-/// Initializes the page allocator.
-pub fn init_palloc() {
+/// Initializes the buddy page allocator and takes over live early allocations.
+///
+/// # Safety
+///
+/// The BSP must call this once after enabling the kernel page table, with local interrupts disabled
+/// and before starting APs. No other access to the early page allocator may overlap this call.
+pub unsafe fn init_palloc() {
     let page_size_shift = vmm::page_size_shift();
     let page_size = vmm::page_size();
     let dmo = vmm::direct_mapping_offset();
 
     info!("Initializing page allocator...");
 
-    let early_alloc_range = early::phys_addr_range();
-    let (early_alloc_bitmap, _, early_allocbase_paddr) = early::destroy_early_page_allocator();
+    // SAFETY: The caller guarantees exclusive BSP access to the early allocator.
+    let early_alloc_range = unsafe { early::phys_addr_range() };
+    // SAFETY: Exclusive BSP access continues, and the range query's borrow has ended.
+    let (early_alloc_bitmap, _, early_allocbase_paddr) =
+        unsafe { early::destroy_early_page_allocator() };
 
     debug!(
         "Early page allocator at {:x} destroyed, {} pages allocated",

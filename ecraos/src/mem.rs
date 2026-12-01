@@ -75,7 +75,9 @@ fn phys_addr_is_known(addr: PhysAddr) -> bool {
 /// # Safety
 ///
 /// Call exactly once on the BSP, with local interrupts disabled and early per-CPU, trap, and
-/// platform initialization complete. `arg` must point to a valid [`ecraldr_base::BootArg`].
+/// platform initialization complete, before starting APs. `arg` must point to a valid
+/// [`ecraldr_base::BootArg`].
+///
 /// `entry_with_vmm` must be the identity-mapped address of an entry function with the
 /// [`ecraldr_base::KernelEntryType`] signature. The entry and boot argument must be covered by
 /// the physical regions mapped during this call.
@@ -107,18 +109,22 @@ pub(crate) unsafe fn init_and_enable_vmm(
     // used again.
 
     // Determine the layout of the virtual address space.
-    vmm::init_vmm_mode_and_layout::<early::EarlyPageAllocatorImpl>();
+    vmm::init_vmm_mode_and_layout::<early::EarlyPageAllocator>();
 
     // Initialize the early page allocator using the final region table. It depends on the page
     // size info.
-    early::init_early_page_allocator();
+    //
+    // SAFETY: Only the BSP is executing kernel code, with local interrupts disabled.
+    unsafe { early::init_early_page_allocator() };
 
     // Create the page table and early mappings. It depends on the early page allocator.
     // SAFETY: The regions are valid.
     pmm::lock_read_phys_mem_regions(|regions| unsafe { vmm::init_vmm_mapping_early(regions) });
 
     // Allocate the BSP stack area and map it.
-    early::init_bsp_stack(vmm::vmalloc_base());
+    //
+    // SAFETY: The BSP still has exclusive access to the early allocator, with interrupts disabled.
+    unsafe { early::init_bsp_stack(vmm::vmalloc_base()) };
     let bsp_stack = early::bsp_stack();
 
     vmm::map_early_range(
@@ -163,14 +169,22 @@ pub(crate) unsafe fn init_and_enable_vmm(
 /// The physical allocator first records early allocations as allocated pages, including the active
 /// page-table tree. Its owner then transfers to the formal allocator before later initialization
 /// can create virtual mappings, while the identity map remains available for secondary CPU startup.
-pub(crate) fn init_after_enable_vmm() {
+///
+/// # Safety
+///
+/// The BSP must call this once after switching to the kernel page table, with local interrupts
+/// disabled and before starting APs. No other access to the early page allocator may overlap this
+/// call.
+pub(crate) unsafe fn init_after_enable_vmm() {
     print_kernel_location("Kernel location:");
 
     info!("Performing later memory initialization after enabling VMM...");
 
     // Initialize the page allocator.
     // TODO: recycle the loader memory region (as well as the bootstack).
-    allocs::palloc::init_palloc();
+    //
+    // SAFETY: The caller guarantees exclusive BSP access to the early allocator before AP startup.
+    unsafe { allocs::palloc::init_palloc() };
 
     // Initialize the small object allocator.
     allocs::malloc::init_malloc_current_cpu();

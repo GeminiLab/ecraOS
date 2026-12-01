@@ -167,7 +167,10 @@ unsafe fn kernel_entry_with_vmm(hart_id: usize, arg: *const ecraldr_base::BootAr
     info!("Logger initialized");
 
     // Finish memory initialization after enabling VMM.
-    mem::init_after_enable_vmm();
+    //
+    // SAFETY: Only the BSP is executing kernel code, interrupts remain disabled, and the early
+    // allocator is idle after constructing the page table and stack.
+    unsafe { mem::init_after_enable_vmm() };
 
     // Discover the platform and map controller MMIO before initializing any controller.
     let boot_arg = unsafe { arg.as_ref_unchecked() };
