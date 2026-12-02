@@ -194,6 +194,8 @@ pub enum PhysMemoryRegionsLockError {
 /// Some operations, such as console output or logging, may access the table implicitly and must be
 /// checked carefully.
 ///
+/// It's the caller's responsibility to use the correct lock order if multiple locks are needed.
+///
 /// # Panics
 ///
 /// Panics before early memory discovery initializes the table.
@@ -210,6 +212,8 @@ pub fn lock_read_phys_mem_regions<R>(reader: impl FnOnce(&[PhysMemoryRegion]) ->
 ///
 /// Some operations, such as console output or logging, may access the table implicitly and must be
 /// checked carefully.
+///
+/// It's the caller's responsibility to use the correct lock order if multiple locks are needed.
 ///
 /// # Errors
 ///
@@ -233,6 +237,8 @@ pub fn try_lock_read_phys_mem_regions<R>(
 ///
 /// Some operations, such as console output or logging, may access the table implicitly and must be
 /// checked carefully.
+///
+/// It's the caller's responsibility to use the correct lock order if multiple locks are needed.
 ///
 /// # Safety
 ///
@@ -260,6 +266,8 @@ pub unsafe fn lock_write_phys_mem_regions<R>(
 ///
 /// Some operations, such as console output or logging, may access the table implicitly and must be
 /// checked carefully.
+///
+/// It's the caller's responsibility to use the correct lock order if multiple locks are needed.
 ///
 /// # Errors
 ///
