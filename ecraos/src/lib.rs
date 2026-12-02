@@ -41,6 +41,13 @@ pub mod reexport {
     pub use exarch;
 }
 
+pub mod reloc {
+    //! Relocation utilities.
+    //!
+    //! This module re-exports everything from the [`exreloc`] crate.
+    pub use exreloc::*;
+}
+
 #[macro_export]
 macro_rules! kprintln {
     ($($arg:tt)*) => {

@@ -54,6 +54,7 @@ RUSTFLAGS="--cfg ecraos_doc" RUSTDOCFLAGS="-Zunstable-options --enable-index-pag
 - [x] [expercpu/expercpu](expercpu/expercpu)
 - [x] [expercpu/expercpu_macros](expercpu/expercpu_macros)
 - [x] [expt](expt)
+- [x] [exreloc](exreloc)
 - [x] [exslab](exslab)
 - [x] [page_table_entry](page_table_entry)
 - [x] [utils/cartesian_product](utils/cartesian_product)
@@ -78,7 +79,6 @@ RUSTFLAGS="--cfg ecraos_doc" RUSTDOCFLAGS="-Zunstable-options --enable-index-pag
       - [ ] vmalloc
     - [x] early
     - [x] pmm
-    - [ ] reloc
     - [x] sections
     - [x] vmm
       - [ ] tlb
