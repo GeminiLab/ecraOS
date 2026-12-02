@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use ecraos::*;
+use ecraos::{app_main_bsp, kprintln};
 
 #[app_main_bsp]
 fn main() {

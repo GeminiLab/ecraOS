@@ -38,6 +38,9 @@ pub use trap::ipi::IpiError;
 
 #[doc(hidden)]
 pub mod reexport {
+    //! Private re-exports for the kernel.
+    //!
+    //! Public re-exports should not be placed here.
     pub use exarch;
 }
 
@@ -51,7 +54,7 @@ pub mod reloc {
 #[macro_export]
 macro_rules! kprintln {
     ($($arg:tt)*) => {
-        crate::reexport::exarch::dbcn_println!($($arg)*)
+        $crate::reexport::exarch::dbcn_println!($($arg)*)
     };
 }
 
