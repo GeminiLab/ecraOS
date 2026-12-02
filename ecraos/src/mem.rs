@@ -14,7 +14,6 @@ use crate::kprintln;
 pub mod allocs;
 mod early;
 pub mod pmm;
-pub(crate) mod reloc;
 pub mod sections;
 pub mod vmm;
 

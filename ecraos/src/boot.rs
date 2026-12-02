@@ -3,12 +3,23 @@
 //! Coordinates BSP initialization, the relocated continuation, and AP startup before entering
 //! the application hooks. Subsystems retain ownership of their initialization implementations.
 
+use exreloc::relocate_me;
 use log::info;
 
 use crate::{
     device, kprintln, logging, mem, mp, percpu, run_app_main_ap, run_app_main_bsp, task, timer,
     trap,
 };
+
+// Symbols for kernel self-relocation.
+unsafe extern "C" {
+    /// Marks the start of the kernel image.
+    fn _skernel();
+    /// Marks the start of the dynamic RELA table.
+    fn _srela_dyn();
+    /// Marks the end of the dynamic RELA entries, before alignment padding.
+    fn _erela_dyn();
+}
 
 /// The ASCII ecraOS wordmark.
 ///
@@ -91,8 +102,8 @@ fn print_hello_banner() {
 /// This function should never be called directly.
 #[ecraldr_base::kernel_entry]
 pub(crate) unsafe fn kernel_entry(hart_id: usize, arg: *const ecraldr_base::BootArg) -> ! {
-    // Relocate the kernel image.
-    unsafe { mem::reloc::relocate_me() };
+    // SAFETY: The linker script provides valid symbols. Interrupts and preemption are disabled.
+    unsafe { relocate_me!(_skernel, _srela_dyn, _erela_dyn) };
 
     // Clear the BSS.
     //
@@ -141,8 +152,8 @@ pub(crate) unsafe fn kernel_entry(hart_id: usize, arg: *const ecraldr_base::Boot
 /// This function should only be called by the [`kernel_entry`] function, via
 /// [`mem::init_and_enable_vmm`], and should never be called directly.
 unsafe fn kernel_entry_with_vmm(hart_id: usize, arg: *const ecraldr_base::BootArg) -> ! {
-    // Relocate the kernel image again.
-    unsafe { mem::reloc::relocate_me() };
+    // SAFETY: The linker script provides valid symbols. Interrupts and preemption are disabled.
+    unsafe { relocate_me!(_skernel, _srela_dyn, _erela_dyn) };
 
     // Re-initialize the per-CPU data area pointer after relocation, to fix the per-CPU data area
     // pointer after relocation.

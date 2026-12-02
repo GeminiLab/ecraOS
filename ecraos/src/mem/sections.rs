@@ -32,6 +32,7 @@
 //! Initialization code uses this module to map the kernel image properly and clear the BSS section.
 
 use exarch::mem::MemoryRegionFlags;
+use exreloc::get_symbol_addr;
 use memory_addr::{AddrRangeBounds, VirtAddrRange};
 
 /// Defines sections from symbols and access flags.
@@ -67,8 +68,8 @@ macro_rules! sections {
                 // Relocation does not change their relative order.
                 unsafe {
                     VirtAddrRange::new_unchecked(
-                        $crate::get_symbol_addr!($start_symbol).into(),
-                        $crate::get_symbol_addr!($end_symbol).into(),
+                        get_symbol_addr!($start_symbol).into(),
+                        get_symbol_addr!($end_symbol).into(),
                     )
                 }
             }
@@ -87,8 +88,8 @@ macro_rules! sections {
                 // Relocation does not change their relative order.
                 unsafe {
                     VirtAddrRange::new_unchecked(
-                        $crate::get_symbol_addr!($start_symbol).into(),
-                        $crate::get_symbol_addr!($aligned_end_symbol).into(),
+                        get_symbol_addr!($start_symbol).into(),
+                        get_symbol_addr!($aligned_end_symbol).into(),
                     )
                 }
             }
@@ -170,8 +171,8 @@ pub fn kernel_range() -> VirtAddrRange {
     // Relocation does not change their relative order.
     unsafe {
         VirtAddrRange::new_unchecked(
-            crate::get_symbol_addr!(_skernel).into(),
-            crate::get_symbol_addr!(_ekernel).into(),
+            get_symbol_addr!(_skernel).into(),
+            get_symbol_addr!(_ekernel).into(),
         )
     }
 }

@@ -1,0 +1,14 @@
+[package]
+name = "exreloc"
+description = "Provides macros for ELF64 relative-relocation application and PC-relative symbol lookup."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/GeminiLab/ecraOS"
+documentation = "https://docs.rs/exreloc"
+readme = "README.md"
+keywords = ["elf", "relocation", "kernel", "no-std"]
+categories = ["no-std", "os"]
+
+[dependencies]

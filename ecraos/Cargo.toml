@@ -20,6 +20,7 @@ expalloc_trait = { path = "../expalloc_trait" }
 expanic = { path = "../expanic" }
 expercpu = { path = "../expercpu/expercpu", features = ["early-slot", "remote-access"] }
 expt = { path = "../expt" }
+exreloc = { path = "../exreloc" }
 exslab = { path = "../exslab" }
 exspin.workspace = true
 heapless = "0.9"

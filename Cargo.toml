@@ -9,6 +9,7 @@ members = [
     "expercpu/expercpu",
     "expercpu/expercpu_macros",
     "expt",
+    "exreloc",
     "exslab",
     "exspin",
     "page_table_entry",
@@ -17,7 +18,8 @@ members = [
     "utils/dyn_static_traits",
     "utils/look_at",
     "utils/maybe_non_generic",
-    "utils/memory_range_set", "utils/semantic_types",
+    "utils/memory_range_set",
+    "utils/semantic_types",
     "utils/size_disp",
 ]
 exclude = [

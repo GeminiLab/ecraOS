@@ -153,6 +153,7 @@ dependencies = [
  "expanic",
  "expercpu",
  "expt",
+ "exreloc",
  "exslab",
  "exspin",
  "heapless",
@@ -271,6 +272,10 @@ dependencies = [
  "thiserror",
  "x86",
 ]
+
+[[package]]
+name = "exreloc"
+version = "0.1.0"
 
 [[package]]
 name = "exslab"
