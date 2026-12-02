@@ -11,7 +11,7 @@
 //! This module provides the [`terminate`] function as the backend for [`expanic`]. It can also be
 //! used directly to terminate the kernel. `terminate` prints the diagnostic to the logger (or the
 //! debug console if the logging subsystem is not initialized), and then requests shutdown with
-//! [`ShutdownReason::Panicked`].
+//! [`ShutdownReason::Panicked`](exarch::power::ShutdownReason::Panicked).
 //!
 //! Diagnostics include the reason, file, line, column, and message. Output is not reentrant and may
 //! deadlock if the logger or console is already locked.
