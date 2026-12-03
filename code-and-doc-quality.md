@@ -74,7 +74,7 @@ RUSTFLAGS="--cfg ecraos_doc" RUSTDOCFLAGS="-Zunstable-options --enable-index-pag
   - [x] logging
   - [ ] mem
     - [ ] allocs
-      - [ ] malloc
+      - [x] malloc
       - [x] palloc
       - [ ] vmalloc
     - [x] early

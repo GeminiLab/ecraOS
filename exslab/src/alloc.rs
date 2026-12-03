@@ -26,15 +26,14 @@ pub enum SlabAllocResult {
     Allocated(NonNull<u8>),
     /// Slab memory that the caller must supply before retrying the allocation.
     ///
-    /// The caller provides exactly this many contiguous mapped writable pages, aligned to the whole
-    /// span, and registers them with [`SlabAllocator::add_slab`].
+    /// The caller must allocate exactly `pages` contiguous mapped writable pages, whose virtual
+    /// address is aligned to the **total size of required pages** (i.e. aligned to
+    /// `pages * page_size`), and register them with [`SlabAllocator::add_slab`]. The alignment
+    /// requirement is essential to deallocate objects correctly.
     NeedsSlab {
         /// Size class whose cache needs a slab.
         size_class: SizeClass,
         /// Exact number of hardware pages in the required slab.
-        ///
-        /// The caller must supply exactly this many contiguous mapped writable pages, aligned to
-        /// the total size of the pages.
         pages: usize,
     },
 }
