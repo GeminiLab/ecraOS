@@ -4,6 +4,12 @@
 //! released only after CPUs that could use an old translation have invalidated it. If a mapping
 //! change may be incomplete, the virtual range and its backing pages remain reserved.
 
+// The current code can deadlock on RISC-V. When a function such as prepare_unmap holds VMALLOC
+// and requests heap memory, the global allocator can log an allocation failure before returning.
+// To write that log, the SBI debug console translates the address of a buffer on the current
+// stack. If vmalloc manages that stack, the translation tries to acquire VMALLOC again on the
+// same CPU.
+
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::range::Range;
 
