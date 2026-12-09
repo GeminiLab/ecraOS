@@ -1,3 +1,5 @@
+//! Tests for occupied ranges, identifier lookup, and free-range selection.
+
 use alloc::{
     alloc::{AllocError, Allocator, Global, Layout},
     format,
@@ -46,6 +48,60 @@ fn range(start: usize, end: usize) -> AddrRange<VirtAddr> {
     AddrRange::new(va!(start), va!(end))
 }
 
+/// Checks that address lookup and ID lookup refer to the same occupied range and payload.
+#[test]
+fn address_lookup_returns_the_id_for_the_current_range() {
+    let mut set = RangeSet::new(range(0, 100));
+    let left = set.try_insert(range(20, 40), 1).unwrap();
+    let right = set.try_insert(range(40, 60), 2).unwrap();
+    assert_ne!(left, right);
+
+    let (bounds, payload) = set.get_mut(left).unwrap();
+    assert_eq!(bounds, range(20, 40));
+    *payload = 3;
+    assert_eq!(set.find_by_addr(va!(39)), Some((left, range(20, 40), &3)));
+    assert_eq!(set.find_by_addr(va!(40)), Some((right, range(40, 60), &2)));
+    assert_eq!(set.find_by_addr(va!(60)), None);
+}
+
+/// Rejects an old ID even after a new range occupies the same addresses.
+#[test]
+fn removed_id_cannot_access_a_reinserted_range() {
+    let mut set = RangeSet::new(range(0, 100));
+    let bounds = range(20, 40);
+    let old = set.try_insert(bounds, "old").unwrap();
+    assert_eq!(set.remove(old), Some((bounds, "old")));
+    assert_eq!(set.find_free_range(100), Some(range(0, 100)));
+
+    let new = set.try_insert(bounds, "new").unwrap();
+    assert_ne!(old, new);
+    assert_eq!(set.get(old), None);
+    assert_eq!(set.get_mut(old), None);
+    assert_eq!(set.remove(old), None);
+    assert_eq!(set.get(new), Some((bounds, &"new")));
+    assert_eq!(set.find_by_addr(va!(30)), Some((new, bounds, &"new")));
+}
+
+/// Keeps existing entries and free space intact when the final ID has been issued.
+#[test]
+fn identifier_exhaustion_does_not_insert_or_wrap() {
+    let mut set = RangeSet::new(range(0, 100));
+    set.last_id = u64::MAX - 1;
+
+    let last = set.try_insert(range(20, 40), "last").unwrap();
+    assert_eq!(
+        set.try_insert(range(40, 60), "uninserted"),
+        Err(TryInsertError::IdExhausted {
+            payload: "uninserted",
+        })
+    );
+    assert_eq!(set.get(last), Some((range(20, 40), &"last")));
+    assert_eq!(set.find_by_addr(va!(40)), None);
+    assert_eq!(set.find_free_range_at(va!(40)), Some(range(40, 100)));
+    assert_eq!(set.remove(last), Some((range(20, 40), "last")));
+    assert_eq!(set.find_free_range(100), Some(range(0, 100)));
+}
+
 /// Verifies that a new range set starts entirely free.
 ///
 /// Checks the initial limit, allocation lookup state, and free-range queries.
@@ -54,7 +110,7 @@ fn new_set_starts_with_entire_limit_free() {
     let set = RangeSet::<VirtAddr>::new(range(0, 100));
 
     assert_eq!(set.limit(), range(0, 100));
-    assert!(set.find(va!(0)).is_none());
+    assert!(set.find_by_addr(va!(0)).is_none());
     assert_eq!(set.find_free_range(100), Some(range(0, 100)));
     assert_eq!(set.find_free_range(101), None);
     assert_eq!(set.find_free_range_at(va!(0)), Some(range(0, 100)));
@@ -81,11 +137,17 @@ fn new_set_with_empty_limit_has_no_free_range() {
 fn insert_middle_range_splits_free_range() {
     let mut set = RangeSet::new(range(0, 100));
 
-    assert_eq!(set.try_insert(range(20, 40), "kernel"), Ok(()));
+    let id = set.try_insert(range(20, 40), "kernel").unwrap();
 
-    assert_eq!(set.find(va!(20)), Some((range(20, 40), &"kernel")));
-    assert_eq!(set.find(va!(39)), Some((range(20, 40), &"kernel")));
-    assert!(set.find(va!(40)).is_none());
+    assert_eq!(
+        set.find_by_addr(va!(20)),
+        Some((id, range(20, 40), &"kernel"))
+    );
+    assert_eq!(
+        set.find_by_addr(va!(39)),
+        Some((id, range(20, 40), &"kernel"))
+    );
+    assert!(set.find_by_addr(va!(40)).is_none());
     assert_eq!(set.find_free_range_at(va!(10)), Some(range(0, 20)));
     assert_eq!(set.find_free_range_at(va!(20)), None);
     assert_eq!(set.find_free_range_at(va!(50)), Some(range(40, 100)));
@@ -98,13 +160,13 @@ fn insert_middle_range_splits_free_range() {
 fn adjacent_ranges_do_not_overlap() {
     let mut set = RangeSet::new(range(0, 100));
 
-    assert_eq!(set.try_insert(range(20, 40), 1), Ok(()));
-    assert_eq!(set.try_insert(range(40, 60), 2), Ok(()));
-    assert_eq!(set.try_insert(range(0, 20), 3), Ok(()));
+    let a = set.try_insert(range(20, 40), 1).unwrap();
+    let b = set.try_insert(range(40, 60), 2).unwrap();
+    let c = set.try_insert(range(0, 20), 3).unwrap();
 
-    assert_eq!(set.find(va!(0)), Some((range(0, 20), &3)));
-    assert_eq!(set.find(va!(20)), Some((range(20, 40), &1)));
-    assert_eq!(set.find(va!(40)), Some((range(40, 60), &2)));
+    assert_eq!(set.find_by_addr(va!(0)), Some((c, range(0, 20), &3)));
+    assert_eq!(set.find_by_addr(va!(20)), Some((a, range(20, 40), &1)));
+    assert_eq!(set.find_by_addr(va!(40)), Some((b, range(40, 60), &2)));
     assert_eq!(set.find_free_range_at(va!(60)), Some(range(60, 100)));
 }
 
@@ -114,9 +176,9 @@ fn adjacent_ranges_do_not_overlap() {
 #[test]
 fn find_free_range_returns_smallest_suitable_range() {
     let mut set = RangeSet::new(range(0, 100));
-    assert_eq!(set.try_insert(range(10, 20), ()), Ok(()));
-    assert_eq!(set.try_insert(range(40, 50), ()), Ok(()));
-    assert_eq!(set.try_insert(range(80, 90), ()), Ok(()));
+    set.try_insert(range(10, 20), ()).unwrap();
+    set.try_insert(range(40, 50), ()).unwrap();
+    set.try_insert(range(80, 90), ()).unwrap();
 
     assert_eq!(set.find_free_range(10), Some(range(0, 10)));
     assert_eq!(set.find_free_range(11), Some(range(20, 40)));
@@ -130,7 +192,7 @@ fn find_free_range_returns_smallest_suitable_range() {
 #[test]
 fn try_insert_reports_overlap_and_returns_payload() {
     let mut set = RangeSet::new(range(0, 100));
-    assert_eq!(set.try_insert(range(20, 40), "first"), Ok(()));
+    set.try_insert(range(20, 40), "first").unwrap();
 
     assert_eq!(
         set.try_insert(range(30, 50), "second"),
@@ -181,14 +243,14 @@ fn try_insert_reports_out_of_limit_ranges() {
 #[test]
 fn remove_returns_range_to_free_set_and_coalesces_neighbors() {
     let mut set = RangeSet::new(range(0, 100));
-    assert_eq!(set.try_insert(range(20, 40), "a"), Ok(()));
-    assert_eq!(set.try_insert(range(60, 80), "b"), Ok(()));
+    let a = set.try_insert(range(20, 40), "a").unwrap();
+    let b = set.try_insert(range(60, 80), "b").unwrap();
 
-    assert_eq!(set.remove(va!(25)), Some((range(20, 40), "a")));
-    assert!(set.find(va!(25)).is_none());
+    assert_eq!(set.remove(a), Some((range(20, 40), "a")));
+    assert!(set.find_by_addr(va!(25)).is_none());
     assert_eq!(set.find_free_range_at(va!(20)), Some(range(0, 60)));
 
-    assert_eq!(set.remove(va!(70)), Some((range(60, 80), "b")));
+    assert_eq!(set.remove(b), Some((range(60, 80), "b")));
     assert_eq!(set.find_free_range_at(va!(50)), Some(range(0, 100)));
     assert_eq!(set.find_free_range(100), Some(range(0, 100)));
 }
@@ -212,9 +274,9 @@ fn try_insert_rejects_empty_ranges() {
         set.free_ranges_by_addr().collect::<Vec<_>>(),
         [range(0, 100)]
     );
-    assert_eq!(set.try_insert(range(40, 60), "spanning"), Ok(()));
+    set.try_insert(range(40, 60), "spanning").unwrap();
 
-    assert_eq!(set.try_insert(range(90, 100), "tail"), Ok(()));
+    set.try_insert(range(90, 100), "tail").unwrap();
     assert_eq!(
         set.try_insert(range(100, 100), "end"),
         Err(TryInsertError::Empty {
@@ -234,10 +296,13 @@ fn new_in_uses_given_allocator() {
     let initial_allocations = allocations.get();
     assert!(initial_allocations > 0);
 
-    assert_eq!(set.try_insert(range(20, 40), "kernel"), Ok(()));
+    let id = set.try_insert(range(20, 40), "kernel").unwrap();
     assert!(allocations.get() > initial_allocations);
-    assert_eq!(set.find(va!(30)), Some((range(20, 40), &"kernel")));
-    assert_eq!(set.remove(va!(30)), Some((range(20, 40), "kernel")));
+    assert_eq!(
+        set.find_by_addr(va!(30)),
+        Some((id, range(20, 40), &"kernel"))
+    );
+    assert_eq!(set.remove(id), Some((range(20, 40), "kernel")));
     assert_eq!(set.find_free_range(100), Some(range(0, 100)));
 }
 
@@ -247,8 +312,8 @@ fn new_in_uses_given_allocator() {
 #[test]
 fn iter_yields_occupied_ranges_by_address() {
     let mut set = RangeSet::new(range(0, 100));
-    assert_eq!(set.try_insert(range(60, 80), "b"), Ok(()));
-    assert_eq!(set.try_insert(range(20, 40), "a"), Ok(()));
+    set.try_insert(range(60, 80), "b").unwrap();
+    set.try_insert(range(20, 40), "a").unwrap();
 
     assert_eq!(
         set.iter().collect::<Vec<_>>(),
@@ -262,7 +327,7 @@ fn iter_yields_occupied_ranges_by_address() {
 #[test]
 fn debug_lists_limit_occupied_and_free_ranges() {
     let mut set = RangeSet::new(range(0, 100));
-    assert_eq!(set.try_insert(range(20, 40), "kernel"), Ok(()));
+    set.try_insert(range(20, 40), "kernel").unwrap();
 
     assert_eq!(
         format!("{set:?}"),
@@ -297,8 +362,12 @@ fn try_insert_errors_display_ranges() {
         payload: "empty",
         range: range(50, 50),
     };
+    let id_exhausted = TryInsertError::<VirtAddr, _>::IdExhausted { payload: "pending" };
 
     assert_error(&overlap);
+    assert_error(&out_of_limit);
+    assert_error(&empty);
+    assert_error(&id_exhausted);
     assert_eq!(
         overlap.to_string(),
         "range overlaps the existing range VA:0x14..VA:0x28"
@@ -308,4 +377,5 @@ fn try_insert_errors_display_ranges() {
         "range VA:0x0..VA:0x14 is outside the limit VA:0xa..VA:0x64"
     );
     assert_eq!(empty.to_string(), "range VA:0x32..VA:0x32 is empty");
+    assert_eq!(id_exhausted.to_string(), "range identifiers exhausted");
 }

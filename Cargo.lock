@@ -414,6 +414,8 @@ name = "memory_range_set"
 version = "0.1.0"
 dependencies = [
  "memory_addr",
+ "semantic_types",
+ "thiserror",
 ]
 
 [[package]]

@@ -10,25 +10,38 @@ use alloc::{
     alloc::{Allocator, Global},
     collections::{btree_map::BTreeMap, btree_set::BTreeSet},
 };
-use core::{
-    cmp::Ordering,
-    fmt,
-    ops::{Bound, Deref},
-};
+use core::{fmt, ops::Bound};
 
 use memory_addr::{AddrRange, AddrRangeBounds, MemoryAddr};
+use semantic_types::semantic_type;
 
-/// Tests for range set behavior.
-///
-/// Defines behavior specifications for range insertion, removal, lookup, and free-range queries.
+pub mod error;
+mod wrappers;
+
 #[cfg(test)]
 mod tests;
+
+pub use error::TryInsertError;
+use wrappers::{AddrRangeBySize, AddrRangeByStart};
+
+/// An opaque identifier for one insertion into a [`RangeSet`].
+///
+/// Use it only with the set that issued it.
+#[semantic_type(no_from_repr, ord, hash)]
+pub struct RangeId(
+    /// The insertion sequence number within the issuing set.
+    u64,
+);
 
 /// An occupied range stored in a range set.
 ///
 /// This entry keeps the occupied address range together with the payload associated with that
 /// range.
 struct RangeInSet<M: MemoryAddr, P> {
+    /// The identifier issued when this range was inserted.
+    ///
+    /// This ID is unique within the set and won't be reused even the range is removed.
+    id: RangeId,
     /// The occupied address range.
     ///
     /// Its start address is also the key of this entry in the occupied-range map.
@@ -39,260 +52,17 @@ struct RangeInSet<M: MemoryAddr, P> {
     payload: P,
 }
 
-/// An address range ordered by its size.
+/// A set of non-overlapping occupied memory ranges within a limit with associated payloads.
 ///
-/// This wrapper lets the free-range size index search for the smallest range that satisfies a
-/// requested allocation size.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[repr(transparent)]
-struct AddrRangeBySize<M: MemoryAddr>(pub AddrRange<M>);
-
-/// Constructs size-ordered address ranges.
+/// The set assigns a non-zero [`RangeId`] to each insertion. The ID is unique within the set and
+/// is never reused, even if the range is removed. Inserted ranges are accessed by its ID, while
+/// it's still possible to find a range by an address within it.
 ///
-/// The constructors create stored index entries and lookup sentinels.
-impl<M: MemoryAddr> AddrRangeBySize<M> {
-    /// Creates a size-ordered address range.
-    ///
-    /// Wraps the given address range so it can be stored in the size-ordered free-range index.
-    const fn new(range: AddrRange<M>) -> Self {
-        Self(range)
-    }
-
-    /// Creates a lower dummy size-ordered address range.
-    ///
-    /// Builds a sentinel that is less than or equal to any other size-ordered range with the same
-    /// size.
-    fn dummy_lower(size: usize) -> Self {
-        // SAFETY: We know that the start and end are valid addresses.
-        unsafe { Self(AddrRange::new_unchecked(0.into(), size.into())) }
-    }
-}
-
-/// Provides immutable access to the wrapped range of a size-ordered entry.
+/// The set also tracks the remaining free ranges within the limit. Free ranges can be found by
+/// address or by size. Free ranges do not have associated payloads, and are split or merged
+/// automatically as occupied ranges are inserted or removed.
 ///
-/// Range accessors such as `size` and `contains` can be called on the wrapper directly.
-impl<M: MemoryAddr> Deref for AddrRangeBySize<M> {
-    /// The wrapped address range type.
-    ///
-    /// The wrapper changes only the ordering of this range.
-    type Target = AddrRange<M>;
-
-    /// Dereferences to the wrapped address range.
-    ///
-    /// Allows size-ordered range wrappers to be used where immutable address range access is
-    /// needed.
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-/// Partially orders size-ordered address ranges.
-///
-/// The ordering is total and delegates to [`Ord`].
-impl<M: MemoryAddr> PartialOrd for AddrRangeBySize<M> {
-    /// Partially compares ranges by size, then start address.
-    ///
-    /// Provides the same ordering keys as [`Ord`] while preserving the trait contract.
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Orders address ranges by size, then start address.
-///
-/// The smallest suitable range is therefore the first entry at or above a size sentinel.
-impl<M: MemoryAddr> Ord for AddrRangeBySize<M> {
-    /// Compares ranges by size, then start address.
-    ///
-    /// Orders free ranges for best-fit lookup with deterministic tie-breaking by address.
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        match self.size().cmp(&other.size()) {
-            Ordering::Equal => self.0.start.cmp(&other.0.start),
-            other => other,
-        }
-    }
-}
-
-/// An address range ordered by its start address.
-///
-/// This wrapper lets the free-range address index search for ranges by their position in the
-/// managed address space.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[repr(transparent)]
-struct AddrRangeByStart<M: MemoryAddr>(pub AddrRange<M>);
-
-/// Constructs start-ordered address ranges.
-///
-/// The constructors create stored index entries and lookup sentinels.
-impl<M: MemoryAddr> AddrRangeByStart<M> {
-    /// Creates a start-ordered address range.
-    ///
-    /// Wraps the given address range so it can be stored in the address-ordered free-range index.
-    const fn new(range: AddrRange<M>) -> Self {
-        Self(range)
-    }
-
-    /// Creates a lower dummy start-ordered address range.
-    ///
-    /// Builds a sentinel that is less than or equal to any other start-ordered range with the same
-    /// start address.
-    fn dummy_lower(addr: M) -> Self {
-        // SAFETY: We know that the start and end are valid addresses.
-        unsafe { Self(AddrRange::new_unchecked(addr, addr)) }
-    }
-}
-
-/// Provides immutable access to the wrapped range of a start-ordered entry.
-///
-/// Range accessors such as `start` and `contains` can be called on the wrapper directly.
-impl<M: MemoryAddr> Deref for AddrRangeByStart<M> {
-    /// The wrapped address range type.
-    ///
-    /// The wrapper changes only the ordering of this range.
-    type Target = AddrRange<M>;
-
-    /// Dereferences to the wrapped address range.
-    ///
-    /// Allows start-ordered range wrappers to be used where immutable address range access is
-    /// needed.
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-/// Partially orders start-ordered address ranges.
-///
-/// The ordering is total and delegates to [`Ord`].
-impl<M: MemoryAddr> PartialOrd for AddrRangeByStart<M> {
-    /// Partially compares ranges by start address, then end address.
-    ///
-    /// Provides the same ordering keys as [`Ord`] while preserving the trait contract.
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Orders address ranges by start address, then end address.
-///
-/// The free range containing an address is therefore the last entry that starts at or below it.
-impl<M: MemoryAddr> Ord for AddrRangeByStart<M> {
-    /// Compares ranges by start address, then end address.
-    ///
-    /// Orders free ranges for address lookup with deterministic tie-breaking by range end.
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        match self.0.start.cmp(&other.0.start) {
-            Ordering::Equal => self.0.end.cmp(&other.0.end),
-            other => other,
-        }
-    }
-}
-
-/// An error returned by range insertion.
-///
-/// Describes why a range could not be inserted and returns the insertion payload to the caller.
-///
-/// # Examples
-///
-/// ```
-/// use memory_addr::{VirtAddr, va_range};
-/// use memory_range_set::{RangeSet, TryInsertError};
-///
-/// let mut set = RangeSet::new(va_range!(0..100));
-/// set.try_insert(va_range!(20..40), "kernel")?;
-///
-/// assert_eq!(
-///     set.try_insert(va_range!(30..50), "driver"),
-///     Err(TryInsertError::Overlap {
-///         payload: "driver",
-///         existing: va_range!(20..40),
-///     })
-/// );
-/// # Ok::<(), memory_range_set::TryInsertError<VirtAddr, &str>>(())
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TryInsertError<M: MemoryAddr, P> {
-    /// A range overlapping an existing range.
-    ///
-    /// Indicates that the requested insertion overlaps a range already present in the set.
-    Overlap {
-        /// The insertion payload.
-        ///
-        /// Returns the payload supplied for the failed insertion.
-        payload: P,
-
-        /// The overlapping existing range.
-        ///
-        /// Identifies the range already present in the set that conflicts with the insertion.
-        existing: AddrRange<M>,
-    },
-
-    /// A range outside the set limit.
-    ///
-    /// Indicates that the requested insertion is not fully contained in the set limit.
-    OutOfLimit {
-        /// The insertion payload.
-        ///
-        /// Returns the payload supplied for the failed insertion.
-        payload: P,
-
-        /// The requested insertion range.
-        ///
-        /// Identifies the range that was rejected because it falls outside the set limit.
-        range: AddrRange<M>,
-
-        /// The range set limit.
-        ///
-        /// Identifies the containing limit required for all inserted ranges.
-        limit: AddrRange<M>,
-    },
-
-    /// An empty range.
-    ///
-    /// Indicates that the requested insertion contains no address. An empty range would split a
-    /// free range without occupying any of it, so it is rejected before any other check.
-    Empty {
-        /// The insertion payload.
-        ///
-        /// Returns the payload supplied for the failed insertion.
-        payload: P,
-
-        /// The requested insertion range.
-        ///
-        /// Its start and end addresses are equal.
-        range: AddrRange<M>,
-    },
-}
-
-/// Formats insertion errors as messages.
-///
-/// The messages describe the rejected or conflicting ranges and omit the payload.
-impl<M: MemoryAddr + fmt::Debug, P> fmt::Display for TryInsertError<M, P> {
-    /// Writes the error message.
-    ///
-    /// Ranges are written with their debug representation.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Overlap { existing, .. } => {
-                write!(f, "range overlaps the existing range {existing:?}")
-            }
-            Self::OutOfLimit { range, limit, .. } => {
-                write!(f, "range {range:?} is outside the limit {limit:?}")
-            }
-            Self::Empty { range, .. } => write!(f, "range {range:?} is empty"),
-        }
-    }
-}
-
-/// Reports insertion errors through the standard error trait.
-///
-/// The errors have no source.
-impl<M: MemoryAddr + fmt::Debug, P: fmt::Debug> core::error::Error for TryInsertError<M, P> {}
-
-/// A set of non-overlapping occupied memory ranges.
-///
-/// The set manages a fixed address limit. Inserted ranges are treated as occupied and are
-/// associated with a payload, while the remaining portions of the limit are tracked as free ranges.
-/// Occupied and free ranges are never empty.
+/// Neither occupied nor free ranges can be empty.
 ///
 /// `M` is the address type and `P` is the payload type. `A` is the allocator of the internal
 /// B-tree nodes. [`RangeSet::new`] uses the global allocator, and [`RangeSet::new_in`] accepts
@@ -308,7 +78,11 @@ where
     /// The occupied ranges keyed by start address.
     ///
     /// Each entry stores the complete range and its payload.
-    map: BTreeMap<M, RangeInSet<M, P>, A>,
+    ranges_by_start: BTreeMap<M, RangeInSet<M, P>, A>,
+    /// The start address of each occupied range, keyed by its `RangeId`.
+    starts_by_id: BTreeMap<RangeId, M, A>,
+    /// The most recently issued sequence number, or zero before the first insertion.
+    last_id: u64,
     /// The free ranges ordered by size, then start address.
     ///
     /// This index serves best-fit lookup and contains the same ranges as `free_ranges_by_addr`.
@@ -321,11 +95,10 @@ where
 
 /// An internal inconsistency panic helper.
 ///
-/// Emits a uniform panic message for impossible states where the occupied-range map and free-range
-/// indexes are no longer synchronized.
+/// Reports a mismatch between the set's indexes.
 macro_rules! unreachable_inconsistency {
     () => {
-        unreachable!("internal error: inconsistency between allocated ranges and free ranges");
+        unreachable!("internal error: inconsistent range set indexes")
     };
 }
 
@@ -355,7 +128,7 @@ impl<M: MemoryAddr, P> RangeSet<M, P> {
 
 /// Creates, queries, and updates range sets.
 ///
-/// Every update keeps the occupied-range map and both free-range indexes consistent.
+/// Every update keeps both occupied-range indexes and both free-range indexes consistent.
 impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
     /// Creates a range set with the given address limit and allocator.
     ///
@@ -378,7 +151,9 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
     pub fn new_in(limit: AddrRange<M>, alloc: A) -> Self {
         let mut result = Self {
             limit,
-            map: BTreeMap::new_in(alloc.clone()),
+            ranges_by_start: BTreeMap::new_in(alloc.clone()),
+            starts_by_id: BTreeMap::new_in(alloc.clone()),
+            last_id: 0,
             free_ranges_by_size: BTreeSet::new_in(alloc.clone()),
             free_ranges_by_addr: BTreeSet::new_in(alloc),
         };
@@ -390,10 +165,41 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
         result
     }
 
-    /// Finds the range containing the given address.
+    /// Looks up an occupied range and its payload by [`RangeId`].
     ///
-    /// Returns the occupied range and an immutable reference to its payload, or `None` when the
-    /// address is free or outside the set limit.
+    /// Returns [`None`] if the range is not found. Use only IDs issued by this set.
+    ///
+    /// Use [`Self::find_by_addr`] when targeting a specific address instead of an ID.
+    pub fn get(&self, id: RangeId) -> Option<(AddrRange<M>, &P)> {
+        let start = self.starts_by_id.get(&id)?;
+        let entry = self
+            .ranges_by_start
+            .get(start)
+            .unwrap_or_else(|| unreachable_inconsistency!());
+        Some((entry.range, &entry.payload))
+    }
+
+    /// Looks up an occupied range by [`RangeId`] and borrows its payload mutably.
+    ///
+    /// Returns [`None`] if the range is not found. Use only IDs issued by this set.
+    /// Changing the payload does not change the range or ID.
+    ///
+    /// Use [`Self::find_by_addr_mut`] when targeting a specific address instead of an ID.
+    pub fn get_mut(&mut self, id: RangeId) -> Option<(AddrRange<M>, &mut P)> {
+        let start = self.starts_by_id.get(&id)?;
+        let entry = self
+            .ranges_by_start
+            .get_mut(start)
+            .unwrap_or_else(|| unreachable_inconsistency!());
+        Some((entry.range, &mut entry.payload))
+    }
+
+    /// Finds the current occupied range containing the given address.
+    ///
+    /// Returns its [`RangeId`], bounds, and payload, or [`None`] for a free or out-of-limit
+    /// address.
+    ///
+    /// Use [`Self::get`] when targeting a specific insertion by ID.
     ///
     /// # Examples
     ///
@@ -402,23 +208,26 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
     /// use memory_range_set::RangeSet;
     ///
     /// let mut set = RangeSet::new(va_range!(0..100));
-    /// set.try_insert(va_range!(20..40), "kernel")?;
-    /// assert_eq!(set.find(va!(30)).map(|(_, payload)| *payload), Some("kernel"));
-    /// assert_eq!(set.find(va!(50)), None);
+    /// let id = set.try_insert(va_range!(20..40), "kernel")?;
+    /// assert_eq!(set.find_by_addr(va!(30)), Some((id, va_range!(20..40), &"kernel")));
+    /// assert_eq!(set.find_by_addr(va!(50)), None);
     /// # Ok::<(), memory_range_set::TryInsertError<VirtAddr, &str>>(())
     /// ```
-    pub fn find(&self, addr: M) -> Option<(AddrRange<M>, &P)> {
-        let (_, candidate) = self.map.range(..=addr).next_back()?;
-        candidate
-            .range
-            .contains(addr)
-            .then_some((candidate.range, &candidate.payload))
+    pub fn find_by_addr(&self, addr: M) -> Option<(RangeId, AddrRange<M>, &P)> {
+        let (_, candidate) = self.ranges_by_start.range(..=addr).next_back()?;
+        candidate.range.contains(addr).then_some((
+            candidate.id,
+            candidate.range,
+            &candidate.payload,
+        ))
     }
 
     /// Finds the range containing the given address mutably.
     ///
-    /// Returns the occupied range and a mutable reference to its payload, or `None` when the
-    /// address is free or outside the set limit.
+    /// Returns its [`RangeId`], bounds, and a mutable reference to its payload, or [`None`] for a
+    /// free or out-of-limit address.
+    ///
+    /// Use [`Self::get_mut`] when targeting a specific insertion by ID.
     ///
     /// # Examples
     ///
@@ -427,25 +236,26 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
     /// use memory_range_set::RangeSet;
     ///
     /// let mut set = RangeSet::new(va_range!(0..100));
-    /// set.try_insert(va_range!(20..40), 1)?;
-    /// if let Some((_, payload)) = set.find_mut(va!(30)) {
+    /// let id = set.try_insert(va_range!(20..40), 1)?;
+    /// if let Some((_, _, payload)) = set.find_by_addr_mut(va!(30)) {
     ///     *payload = 2;
     /// }
-    /// assert_eq!(set.find(va!(30)).map(|(_, payload)| *payload), Some(2));
+    /// assert_eq!(set.get(id), Some((va_range!(20..40), &2)));
     /// # Ok::<(), memory_range_set::TryInsertError<VirtAddr, i32>>(())
     /// ```
-    pub fn find_mut(&mut self, addr: M) -> Option<(AddrRange<M>, &mut P)> {
-        let (_, candidate) = self.map.range_mut(..=addr).next_back()?;
-        candidate
-            .range
-            .contains(addr)
-            .then_some((candidate.range, &mut candidate.payload))
+    pub fn find_by_addr_mut(&mut self, addr: M) -> Option<(RangeId, AddrRange<M>, &mut P)> {
+        let (_, candidate) = self.ranges_by_start.range_mut(..=addr).next_back()?;
+        candidate.range.contains(addr).then_some((
+            candidate.id,
+            candidate.range,
+            &mut candidate.payload,
+        ))
     }
 
-    /// Removes the range containing the given address.
+    /// Removes the range with the given [`RangeId`].
     ///
-    /// Returns the removed range and its payload, or `None` when the address is free or outside the
-    /// set limit. The removed range becomes free and is coalesced with neighboring free ranges.
+    /// Returns the removed range and its payload, or [`None`] if no range with that ID exists.
+    /// Use only IDs issued by this set. Removal merges the freed space with adjacent free ranges.
     ///
     /// # Examples
     ///
@@ -454,22 +264,20 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
     /// use memory_range_set::RangeSet;
     ///
     /// let mut set = RangeSet::new(va_range!(0..100));
-    /// set.try_insert(va_range!(20..40), "kernel")?;
+    /// let id = set.try_insert(va_range!(20..40), "kernel")?;
     /// assert_eq!(
-    ///     set.remove(va!(30)),
+    ///     set.remove(id),
     ///     Some((va_range!(20..40), "kernel"))
     /// );
     /// assert_eq!(set.find_free_range_at(va!(30)), Some(va_range!(0..100)));
     /// # Ok::<(), memory_range_set::TryInsertError<VirtAddr, &str>>(())
     /// ```
-    pub fn remove(&mut self, addr: M) -> Option<(AddrRange<M>, P)> {
-        let (&start, candidate) = self.map.range(..=addr).next_back()?;
-
-        if !candidate.range.contains(addr) {
-            return None;
-        }
-
-        let value = self.map.remove(&start)?;
+    pub fn remove(&mut self, id: RangeId) -> Option<(AddrRange<M>, P)> {
+        let start = self.starts_by_id.remove(&id)?;
+        let value = self
+            .ranges_by_start
+            .remove(&start)
+            .unwrap_or_else(|| unreachable_inconsistency!());
         let mut merged = value.range;
 
         if let Some(left) = self.find_free_range_ending_at(merged.start) {
@@ -515,9 +323,9 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
 
     /// Tries to insert a range into the set.
     ///
-    /// Inserts the range as occupied and associates it with the payload. Returns an error with the
-    /// payload when the range is empty, falls outside the set limit, or overlaps an existing
-    /// occupied range. The checks run in that order.
+    /// Returns a new [`RangeId`] for the inserted range. Rejects an empty range, a range outside
+    /// the limit, an overlap, or identifier exhaustion, in that order. On error the set is
+    /// unchanged and the error carries the supplied payload.
     ///
     /// # Examples
     ///
@@ -526,15 +334,15 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
     /// use memory_range_set::RangeSet;
     ///
     /// let mut set = RangeSet::new(va_range!(0..100));
-    /// set.try_insert(va_range!(20..40), "kernel")?;
-    /// assert_eq!(set.find(va!(30)).map(|(_, payload)| *payload), Some("kernel"));
+    /// let id = set.try_insert(va_range!(20..40), "kernel")?;
+    /// assert_eq!(set.get(id), Some((va_range!(20..40), &"kernel")));
     /// # Ok::<(), memory_range_set::TryInsertError<VirtAddr, &str>>(())
     /// ```
     pub fn try_insert(
         &mut self,
         range: AddrRange<M>,
         payload: P,
-    ) -> Result<(), TryInsertError<M, P>> {
+    ) -> Result<RangeId, TryInsertError<M, P>> {
         if range.is_empty() {
             return Err(TryInsertError::Empty { payload, range });
         }
@@ -547,7 +355,9 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
             });
         }
 
-        let cursor = self.map.lower_bound(Bound::Excluded(&range.start));
+        let cursor = self
+            .ranges_by_start
+            .lower_bound(Bound::Excluded(&range.start));
 
         // Check whether the previous range overlaps with the new range.
         if let Some((_, candidate)) = cursor.peek_prev()
@@ -569,14 +379,22 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
             });
         }
 
-        // No overlap found, insert the new range.
+        let Some(next_id) = self.last_id.checked_add(1) else {
+            return Err(TryInsertError::IdExhausted { payload });
+        };
+        let id = RangeId(next_id);
+
+        // No overlap found. Replace the containing free range with any leftover pieces.
         let free_range = self.find_free_range_at(range.start).unwrap_or_else(|| {
             unreachable_inconsistency!();
         });
         debug_assert!(free_range.contains_range(range));
         self.remove_free_range(free_range);
 
-        self.map.insert(range.start, RangeInSet { range, payload });
+        self.ranges_by_start
+            .insert(range.start, RangeInSet { id, range, payload });
+        self.starts_by_id.insert(id, range.start);
+        self.last_id = next_id;
 
         if free_range.start < range.start {
             let new_free_range = AddrRange::new(free_range.start, range.start);
@@ -588,7 +406,7 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
             self.insert_free_range(new_free_range);
         }
 
-        Ok(())
+        Ok(id)
     }
 
     /// Finds a free range of at least the given size.
@@ -708,7 +526,9 @@ impl<M: MemoryAddr, P, A: Allocator + Clone> RangeSet<M, P, A> {
     /// # Ok::<(), memory_range_set::TryInsertError<VirtAddr, &str>>(())
     /// ```
     pub fn iter(&self) -> impl Iterator<Item = (AddrRange<M>, &P)> {
-        self.map.values().map(|entry| (entry.range, &entry.payload))
+        self.ranges_by_start
+            .values()
+            .map(|entry| (entry.range, &entry.payload))
     }
 
     /// Returns an iterator over the free ranges by address.

@@ -24,12 +24,12 @@ use memory_addr::{va, va_range};
 use memory_range_set::RangeSet;
 
 let mut set = RangeSet::new(va_range!(0x0000..0x8000));
-assert!(set.try_insert(va_range!(0x1000..0x3000), "kernel").is_ok());
-assert!(set.try_insert(va_range!(0x5000..0x6000), "stack").is_ok());
+let kernel = set.try_insert(va_range!(0x1000..0x3000), "kernel").unwrap();
+let stack = set.try_insert(va_range!(0x5000..0x6000), "stack").unwrap();
 
 assert_eq!(
-    set.find(va!(0x2000)),
-    Some((va_range!(0x1000..0x3000), &"kernel"))
+    set.find_by_addr(va!(0x2000)),
+    Some((kernel, va_range!(0x1000..0x3000), &"kernel"))
 );
 assert_eq!(
     set.find_free_range(0x1800),
@@ -37,9 +37,10 @@ assert_eq!(
 );
 
 assert_eq!(
-    set.remove(va!(0x5800)),
+    set.remove(stack),
     Some((va_range!(0x5000..0x6000), "stack"))
 );
+assert_eq!(set.get(stack), None);
 assert_eq!(
     set.find_free_range_at(va!(0x5800)),
     Some(va_range!(0x3000..0x8000))
@@ -53,15 +54,19 @@ assert_eq!(
 
 All ranges are half-open, so ranges that only share an endpoint do not overlap.
 
-- [`RangeSet::try_insert`] adds an occupied range with its payload. It fails with
-  [`TryInsertError::Empty`] when the range is empty, with [`TryInsertError::OutOfLimit`] when the
-  range is not fully inside the limit, and with [`TryInsertError::Overlap`] when the range overlaps
-  an occupied range. Every error returns the payload to the caller.
-- [`RangeSet::find`] and [`RangeSet::find_mut`] return the occupied range that contains an
-  address, together with a reference to its payload.
-- [`RangeSet::remove`] removes the occupied range that contains an address and returns the range
-  and its payload.
+- [`RangeSet::try_insert`] adds an occupied range with its payload and returns a [`RangeId`].
+  It rejects [empty ranges](TryInsertError::Empty), ranges [outside the limit](TryInsertError::OutOfLimit),
+  and [overlaps](TryInsertError::Overlap). It also fails if the set has
+  [no ID left to issue](TryInsertError::IdExhausted). Every error returns the payload to the caller.
+- [`RangeSet::get`] and [`RangeSet::get_mut`] look up the range and payload by ID.
+- [`RangeSet::find_by_addr`] and [`RangeSet::find_by_addr_mut`] look up the occupied range that
+  currently contains an address, returning its ID, range, and a reference to its payload.
+- [`RangeSet::remove`] removes the range by ID and returns the range and its payload.
 - [`RangeSet::iter`] iterates over the occupied ranges and their payloads by start address.
+
+An ID is valid only in the set that issued it. Removing a range invalidates its ID, and inserting
+the same range again yields a new ID. Use address lookup to find what occupies an address now. Use
+ID lookup to refer to a particular insertion across changes to the set.
 
 ## Free ranges
 

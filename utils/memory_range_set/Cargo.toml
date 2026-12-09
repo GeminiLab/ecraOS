@@ -12,3 +12,5 @@ categories = ["data-structures", "memory-management", "no-std"]
 
 [dependencies]
 memory_addr.workspace = true
+semantic_types = { path = "../semantic_types" }
+thiserror.workspace = true
