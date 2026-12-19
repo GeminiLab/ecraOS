@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["TryInsertError"],"struct":["RangeSet"]};
+window.SIDEBAR_ITEMS = {"mod":["error"],"struct":["RangeId","RangeSet"]};

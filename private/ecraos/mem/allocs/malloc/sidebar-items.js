@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["alloc_large","alloc_small","dealloc_large","dealloc_small","init_malloc_current_cpu","with_current_slab"],"static":["CURRENT_SLAB","GLOBAL_ALLOCATOR"],"struct":["CURRENT_SLAB_WRAPPER","EcraosGlobalAlloc","PerCpuSlab"]};
+window.SIDEBAR_ITEMS = {"fn":["alloc_backing_frames","alloc_small_object","dealloc_backing_frames","dealloc_small_object","init_malloc_current_cpu","large_object_frame_count","uses_slab","with_current_slab"],"static":["CURRENT_SLAB","GLOBAL_ALLOCATOR"],"struct":["CURRENT_SLAB_WRAPPER","GlobalAllocImpl","PerCpuSlab"]};

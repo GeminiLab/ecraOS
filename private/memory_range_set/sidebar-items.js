@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["TryInsertError"],"macro":[["unreachable_inconsistency",1]],"struct":["AddrRangeBySize","AddrRangeByStart","FreeRangesDebug","OccupiedRangesDebug","RangeInSet","RangeSet"]};
+window.SIDEBAR_ITEMS = {"macro":[["unreachable_inconsistency",1]],"mod":["error","wrappers"],"struct":["FreeRangesDebug","OccupiedRangesDebug","RangeId","RangeInSet","RangeSet"]};
