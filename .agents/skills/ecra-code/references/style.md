@@ -36,3 +36,20 @@ Apply these rules:
   - When designing a crate or module, or refactoring one, propose a new semantic
     type to the user and follow their decision.
   - When fixing a bug or implementing a feature, keep the existing raw type.
+
+## Make visibility simple
+
+ecraOS favors "simple visibilities" (no visibility modifier and `pub`) over
+"complex visibilities" (`pub(super)`, `pub(crate)`, and `pub(in path)`).
+
+A common mistake is to narrow `pub` items in private or restricted-visibility
+modules solely to prevent hypothetical accidental re-exports. This is typically
+overdefensive. Consider the access restrictions already imposed by the containing
+modules.
+
+Use complex visibilities only when both conditions hold:
+
+- The item needs an access boundary that neither private visibility nor `pub`
+  can express.
+- The restriction adds a required boundary beyond those already imposed by the
+  containing modules.
