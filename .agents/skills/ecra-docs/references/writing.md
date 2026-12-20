@@ -23,6 +23,10 @@ The mechanism can still matter. Explain storage replacement in PMM’s initializ
 description, and transaction coordination after the operation is identified. The
 reader should understand the operation before working through its implementation.
 
+Give each statement enough context for readers to identify what it describes and
+why it matters here. Omit details whose relevance depends on the writer's
+investigation.
+
 For a small helper, a summary and a short explanation of the result and important
 boundary behavior can be enough. For a subsystem, organize around the questions
 its readers actually have. A logging module may need Backend, Usage and Output
@@ -45,6 +49,12 @@ Use each level for its own job:
 Keep one authoritative explanation of each shared rule. Refer to it where useful.
 At an individual method, still state the local effect or obligation needed to use
 that method. A reference should save repetition while keeping that contract clear.
+
+Keep actions, results and obligations attached to the item that owns them. A
+function may perform an allocation and return a record describing it; constructing
+the record does not perform the allocation. Distinguish a trait's contract from an
+adapter's behavior and private implementation details, and state each requirement
+at the layer where it applies.
 
 Choose details by what they let the reader do. Explain a non-obvious return value
 or resource effect. A simple item may need only its summary. A private field does
@@ -82,6 +92,11 @@ restriction to make the documentation feel complete.
 When reporting findings, distinguish source-supported facts from interpretation
 and from a design decision that needs the user’s confirmation.
 
+Use a defined term such as “valid” when it covers the established requirements.
+State another condition only when it adds an independent obligation, and preserve
+an intentional API-wide contract even when an individual implementation could
+accept a weaker condition.
+
 Use `# Safety` for unsafe caller obligations and `# Panics` for applicable panic
 conditions. Use `# Errors` when the signature and error-type documentation do not
 sufficiently explain failure behavior. These sections are conditional on actual
@@ -112,9 +127,9 @@ They serve a different purpose from the public API’s documentation.
 
 Use standard technical terms and the names used consistently by the code. For
 kernel image sections, use section. For a physical memory region table, region
-is appropriate. The lesson is to preserve the concept’s name, not to ban a word
-throughout the repository. Preserve distinctions between concepts with different
-technical meanings.
+is appropriate. Preserve distinctions between concepts with different technical
+meanings; do not vary a concept's name just for wording. Use a synonym only when
+it names a distinct concept or makes an established distinction clearer.
 
 Use ordinary, concrete wording for actions and relationships. Prefer the actual
 lock, field, mapping or caller to an unexplained abstraction. Explain unfamiliar

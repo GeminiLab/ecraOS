@@ -8,6 +8,9 @@ description: Use when choosing or writing ecraOS tests, running format, lint, or
 ## Choose checks
 
 - Identify what could break and which observable behavior would demonstrate correctness.
+- Match each conclusion to its evidence. For generated code, separate the caller from
+  the called body, successful paths from failure paths, and inspected builds from
+  uninspected configurations. State the conditions under which a conclusion holds.
 - For code, build, or test changes, read [the testing guide](references/testing.md)
   and select checks for the affected behavior and targets.
 - For bug fixes, reproduce the failure before changing the implementation and add

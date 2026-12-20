@@ -22,8 +22,16 @@ description: Use when writing, modifying, or reviewing code in ecraOS, including
 - Check error handling, boundary conditions, and the invariants affected by the change.
 - Check that unsafe operations have a clear safety argument and that comments still
   describe the implementation.
+- Choose mechanisms from the actual callers, ownership and lifecycle. Before adding
+  synchronization, an abstraction, or a visibility restriction, identify the problem
+  it solves and check whether existing borrows and module boundaries already solve it.
+  After removing a mechanism, simplify wrappers that no longer have a separate role.
 - Review the final diff for accidental behavior changes and unnecessary complexity.
   For a review-only task, report actionable findings with file locations and impact.
+
+When a follow-up narrows the question, reconsider the conclusion within that scope.
+Keep independent decisions separate: evidence about a function body does not decide
+whether its call site or interface should change.
 
 `cargo fmt` and `cargo clippy` are not enough to enforce all project conventions.
 Check item ordering, imports, address types, and documentation manually as well.
