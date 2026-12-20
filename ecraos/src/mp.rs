@@ -401,7 +401,8 @@ pub fn start_secondary_cpus() -> Result<(), SecondaryCpuError> {
             logical_id: logi_id,
             physical_id: phys_id,
             reason: CpuStartError::BootStackError,
-        })?;
+        })?
+        .range();
 
         let boot_stack_top = boot_stack.end;
 

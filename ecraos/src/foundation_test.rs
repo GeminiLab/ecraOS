@@ -21,7 +21,7 @@ use crate::{
 };
 
 pub use ipi::{IpiDiagnostic, IpiError};
-pub use vmalloc::VMAllocError;
+pub use vmalloc::{VMAllocError, VMAllocToken};
 
 /// Forces one scheduling gap between a failed synchronization acquisition and registration.
 ///
@@ -100,12 +100,13 @@ pub fn page_range(address: VirtAddr) -> VirtAddrRange {
 /// Allocates owned shared pages initialized with one value per page.
 ///
 /// The guarded reservation is visible to readers only after normal mapping completion.
-pub fn allocate_shared(values: &[u64]) -> Result<VirtAddrRange, VMAllocError> {
-    let range = vmalloc::alloc_range_and_map_alloc(
+pub fn allocate_shared(values: &[u64]) -> Result<VMAllocToken, VMAllocError> {
+    let token = vmalloc::alloc_range_and_map_alloc(
         values.len(),
         1,
         MappingFlags::READ.union(MappingFlags::WRITE),
     )?;
+    let range = token.range();
     for (index, &value) in values.iter().enumerate() {
         // SAFETY: The new owned reservation is mapped and has not yet been published to readers.
         unsafe {
@@ -114,7 +115,7 @@ pub fn allocate_shared(values: &[u64]) -> Result<VirtAddrRange, VMAllocError> {
                 .write_volatile(value);
         }
     }
-    Ok(range)
+    Ok(token)
 }
 
 /// Replaces barrier-protected shared pages with distinct physical backing.
@@ -123,11 +124,12 @@ pub fn allocate_shared(values: &[u64]) -> Result<VirtAddrRange, VMAllocError> {
 /// may widen the request to a full flush. Remote invalidation completes after removing the old
 /// mapping and again after installing its replacement. Returns the latter completion's generation.
 pub fn replace_shared(
+    token: VMAllocToken,
     range: VirtAddrRange,
     values: &[u64],
     requests: TlbFlushes<VirtAddr>,
 ) -> Result<u64, VMAllocError> {
-    vmalloc::replace_for_foundation(range, values, requests)
+    vmalloc::replace_for_foundation(token, range, values, requests)
 }
 
 /// Verifies that every selected CPU acknowledged exactly one generation.
@@ -140,10 +142,15 @@ pub fn assert_tlb_completed(targets: &[LogicalCpuId], generation: u64) {
     }
 }
 
+/// Returns the last published TLB invalidation generation.
+pub fn published_tlb_generation() -> u64 {
+    tlb::published_generation()
+}
+
 /// Invalidates all local translations and completes every ready remote CPU.
 ///
 /// This uses the same transaction, request payload and common acknowledgement as mapping changes.
-pub fn flush_all() -> Result<u64, VMAllocError> {
+pub fn flush_all() -> Result<u64, TlbShootdownError> {
     let mut transaction = vmm::MappingTransaction::begin()?;
     LocalTlbFlusher::flush(None);
     transaction.append_remote_flushes(TlbFlushes::Full);
@@ -208,6 +215,7 @@ pub fn assert_tlb_transaction_retry(addresses: [VirtAddr; 2], target: LogicalCpu
         panic!("TLB transaction did not report the injected timeout");
     };
     assert_eq!(details.logical_cpu, target);
+    assert!(details.observed_at >= details.deadline);
     clear_tlb_injection(target);
 
     transaction.perform_remote_flushes().unwrap();
@@ -237,20 +245,8 @@ pub fn backing_frames(range: VirtAddrRange) -> Vec<PhysAddr> {
 /// Removes a complete shared reservation with production completion semantics.
 ///
 /// Timeout returns an error only after retaining the physical and virtual resources in quarantine.
-pub fn deallocate_shared(address: VirtAddr) -> Result<(), VMAllocError> {
-    vmalloc::dealloc_range(address)
-}
-
-/// Extracts common IPI diagnostics from a mapping completion failure.
-///
-/// Non-completion failures remain distinguishable and cannot masquerade as an injected timeout.
-pub fn completion_ipi_error(error: &VMAllocError) -> Option<IpiError> {
-    match error {
-        VMAllocError::Completion(vmalloc::CompletionDiagnostic(TlbShootdownError::Ipi(error))) => {
-            Some(*error)
-        }
-        _ => None,
-    }
+pub fn deallocate_shared(token: VMAllocToken) -> Result<(), VMAllocError> {
+    vmalloc::dealloc_range(token)
 }
 
 /// Reports whether the complete reservation still covers an address.
@@ -295,8 +291,12 @@ pub fn claim_released_frame(address: PhysAddr) -> bool {
 /// Attempts normal mapping into a quarantined reservation.
 ///
 /// The production allocator must reject it before any new PTE or backing allocation.
-pub fn remap_quarantined(range: VirtAddrRange) -> Result<(), VMAllocError> {
-    vmalloc::map_alloc(range, MappingFlags::READ.union(MappingFlags::WRITE))
+pub fn remap_quarantined(token: VMAllocToken) -> Result<(), VMAllocError> {
+    vmalloc::map_alloc(
+        token,
+        token.range(),
+        MappingFlags::READ.union(MappingFlags::WRITE),
+    )
 }
 
 /// Suppresses exactly the next common TLB acknowledgement on one CPU.

@@ -17,9 +17,7 @@ use core::{
 };
 
 use ecraos::{
-    app_main_ap, app_main_bsp, foundation_test as test, kprintln, mp,
-    reexport::{self, exarch},
-    task,
+    app_main_ap, app_main_bsp, foundation_test as test, kprintln, mp, reexport::exarch, task,
 };
 
 /// The one-CPU domains used to place remote readers.
@@ -112,7 +110,8 @@ fn main() {
         .into_iter()
         .filter(|&cpu| cpu != mp::current_cpu_id())
         .collect::<Vec<_>>();
-    let range = test::allocate_shared(&[0x11, 0x22]).unwrap();
+    let token = test::allocate_shared(&[0x11, 0x22]).unwrap();
+    let range = token.range();
     let size = test::page_size();
     let mut readers = Vec::new();
     for &cpu in &targets {
@@ -179,6 +178,7 @@ fn main() {
     command(&targets, 1, None);
     let page = test::page_range(range.start);
     let generation = test::replace_shared(
+        token,
         page,
         &[0x33],
         test::TlbFlushes::None + test::TlbFlush::Page(range.start),
@@ -191,6 +191,7 @@ fn main() {
     );
 
     let generation = test::replace_shared(
+        token,
         range,
         &[0x44, 0x55],
         test::TlbFlushes::None
@@ -204,7 +205,8 @@ fn main() {
         "TLB Pages exact generation={generation} targets={targets:?} remote-observation=[0x44,0x55]"
     );
 
-    let generation = test::replace_shared(range, &[0x66, 0x77], test::TlbFlushes::Full).unwrap();
+    let generation =
+        test::replace_shared(token, range, &[0x66, 0x77], test::TlbFlushes::Full).unwrap();
     command(&targets, 4, Some(generation));
     test::assert_tlb_completed(&targets, generation);
     kprintln!(
@@ -213,7 +215,7 @@ fn main() {
     command(&targets, 5, Some(generation));
 
     let frames = test::backing_frames(range);
-    test::deallocate_shared(range.start).unwrap();
+    test::deallocate_shared(token).unwrap();
     assert!(!test::reservation_retained(range.start));
     for &frame in &frames {
         assert!(
@@ -221,24 +223,36 @@ fn main() {
             "successful frame not reusable: {frame:#x}"
         );
     }
-    let reused = test::allocate_shared(&[0x88, 0x99]).unwrap();
+    let reused_token = test::allocate_shared(&[0x88, 0x99]).unwrap();
+    let reused = reused_token.range();
     assert_eq!(reused, range);
+    assert_ne!(reused_token.id(), token.id());
+    let reused_frames = test::backing_frames(reused);
+    assert!(matches!(
+        test::deallocate_shared(token),
+        Err(test::VMAllocError::NotAllocated)
+    ));
+    assert_eq!(test::backing_frames(reused), reused_frames);
     kprintln!(
         "TLB reuse completed frames={frames:?} VA={:#x} guarded-reservation=reused",
         reused
     );
 
-    let frames = test::backing_frames(reused);
+    let frames = reused_frames;
     let target = targets[0];
+    let previous = test::published_tlb_generation();
+    test::assert_tlb_completed(&targets, previous);
     test::suppress_tlb_ack(target);
-    let error = test::deallocate_shared(reused.start).expect_err("suppressed completion succeeded");
-    let test::IpiError::Timeout(details) =
-        test::completion_ipi_error(&error).expect("missing completion diagnostic")
-    else {
-        panic!("wrong quarantine error: {error:?}")
-    };
-    assert_eq!(details.logical_cpu, target);
-    assert!(details.observed_at >= details.deadline);
+    assert!(matches!(
+        test::deallocate_shared(reused_token),
+        Err(test::VMAllocError::MappingIncomplete)
+    ));
+    let failed = test::published_tlb_generation();
+    assert!(failed > previous);
+    // Only the selected CPU should still have its old acknowledgement. A retry would
+    // publish a new generation and allow that CPU to acknowledge it.
+    test::assert_tlb_completed(&[target], previous);
+    test::assert_tlb_completed(&targets[1..], failed);
     assert!(test::reservation_quarantined(reused.start));
     assert!(test::reservation_retained(reused.start - size));
     assert!(test::reservation_retained(reused.end));
@@ -250,17 +264,21 @@ fn main() {
             "quarantined frame reused"
         );
     }
-    assert!(test::remap_quarantined(reused).is_err());
-    let distinct = test::allocate_shared(&[0xaa, 0xbb]).unwrap();
+    assert!(matches!(
+        test::remap_quarantined(reused_token),
+        Err(test::VMAllocError::Quarantined)
+    ));
+    let distinct = test::allocate_shared(&[0xaa, 0xbb]).unwrap().range();
     assert_ne!(distinct, reused);
     kprintln!(
-        "TLB quarantine {details:?} frames={frames:?} VA={:#x} PTE=cleared live=false frame/VA/guards=retained retry=rejected nextVA={:#x}",
+        "TLB quarantine generation={failed} missing={target} acknowledged={previous} \
+         frames={frames:?} VA={:#x} frame/VA/guards=retained retry=rejected nextVA={:#x}",
         reused,
         distinct
     );
     test::clear_tlb_injection(target);
     let generation = test::flush_all().unwrap();
-    assert!(generation > details.generation.unwrap());
+    assert!(generation > failed);
     test::assert_tlb_completed(&targets, generation);
     kprintln!("TLB recovery exact generation={generation} targets={targets:?}");
 

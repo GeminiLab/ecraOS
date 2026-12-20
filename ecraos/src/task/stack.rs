@@ -20,10 +20,10 @@ use crate::{
 ///
 /// Arbitrary final TaskRef drops can enqueue this node without allocating under an IRQ guard.
 struct StackRelease {
-    /// The usable allocation start for high-level deallocation.
+    /// The reservation to release when the context permits waiting for invalidation.
     ///
     /// Vmalloc retains the full reservation and physical backing until completion.
-    address: VirtAddr,
+    token: vmalloc::VMAllocToken,
     /// The next owned node in the detached release batch.
     ///
     /// Producers write this before publishing their node with Release ordering.
@@ -75,13 +75,13 @@ impl ReleaseQueue {
     ///
     /// Acquire observes each producer's initialized node and link. A concurrent consumer owns a
     /// separate batch, so no node can be released twice.
-    fn drain(&self, mut release: impl FnMut(VirtAddr)) {
+    fn drain(&self, mut release: impl FnMut(vmalloc::VMAllocToken)) {
         let mut next = self.head.swap(ptr::null_mut(), Ordering::AcqRel);
         while !next.is_null() {
             // SAFETY: Atomic detachment transferred ownership of this complete chain to us.
             let node = unsafe { Box::from_raw(next) };
             next = node.next;
-            release(node.address);
+            release(node.token);
         }
     }
 }
@@ -107,9 +107,9 @@ pub(super) fn reap_released_stacks() {
         return;
     }
     let _guard = kernel_guard::NoPreempt::new();
-    RELEASE_QUEUE.drain(|address| {
-        if let Err(error) = vmalloc::dealloc_range(address) {
-            log::error!("stack release retained reservation at {address:#x}: {error:?}");
+    RELEASE_QUEUE.drain(|token| {
+        if let Err(error) = vmalloc::dealloc_range(token) {
+            log::error!("stack release failed for {:#x}: {error:?}", token.range());
         }
     });
 }
@@ -156,30 +156,38 @@ impl KernelStack {
     /// value. The returned stack owns its vmalloc reservation until it is dropped.
     pub fn allocate_with_size(size: usize) -> Result<Self, vmalloc::VMAllocError> {
         let page_count = vmm::page_count_for_bytes(size);
-        let range = vmalloc::alloc_range_and_map_alloc(page_count, 1, KERNEL_STACK_MAPPING_FLAGS)?;
+        let token = vmalloc::alloc_range_and_map_alloc(page_count, 1, KERNEL_STACK_MAPPING_FLAGS)?;
 
-        Ok(Self::new_inner(range))
+        Ok(Self::new_inner(token))
     }
 
     /// Adopts an existing vmalloc stack reservation.
     ///
     /// The caller must provide an allocated and mapped vmalloc range **as is**. The range will be
     /// owned and managed by the returned [`KernelStack`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if vmalloc does not record a reservation with exactly these usable bounds.
     pub(crate) fn adopt_existing(mapped_range: VirtAddrRange) -> Self {
-        Self::new_inner(mapped_range)
+        let token =
+            vmalloc::token_for_addr(mapped_range.start).expect("boot stack is not reserved");
+        assert_eq!(token.range(), mapped_range, "boot stack bounds differ");
+        Self::new_inner(token)
     }
 
     /// Constructs ownership over an already-mapped guarded stack.
     ///
     /// The release node is allocated before the stack can become a current execution context.
-    fn new_inner(mapped_range: VirtAddrRange) -> Self {
+    fn new_inner(token: vmalloc::VMAllocToken) -> Self {
+        let mapped_range = token.range();
         debug_assert!(mapped_range.start.is_aligned(vmm::page_size()));
         debug_assert!(mapped_range.end.is_aligned(vmm::page_size()));
         debug_assert!(mapped_range.end.is_aligned(KERNEL_STACK_ALIGNMENT));
         Self {
             mapped_range,
             release: Some(Box::new(StackRelease {
-                address: mapped_range.start,
+                token,
                 next: ptr::null_mut(),
             })),
         }
@@ -194,7 +202,7 @@ impl KernelStack {
 
     /// Returns the first mapped usable stack address.
     ///
-    /// This boundary identifies the owned vmalloc allocation and lies one page above the low guard.
+    /// This address lies one page above the low guard.
     pub const fn mapped_start(&self) -> VirtAddr {
         self.mapped_range.start
     }
@@ -212,9 +220,9 @@ impl Drop for KernelStack {
             .expect("stack release ownership already transferred");
         if can_release(exarch::trap::local_enabled(), preempt::depth()) {
             let _guard = kernel_guard::NoPreempt::new();
-            if let Err(error) = vmalloc::dealloc_range(self.mapped_start()) {
+            if let Err(error) = vmalloc::dealloc_range(node.token) {
                 log::error!(
-                    "stack release retained reservation at {:#x}: {error:?}",
+                    "stack release failed at {:#x}: {error:?}",
                     self.mapped_start()
                 );
             }
@@ -237,9 +245,8 @@ mod tests {
     };
     use std::sync::Arc;
 
-    use memory_addr::va;
-
     use super::{ReleaseQueue, StackRelease, can_release};
+    use crate::mem::allocs::vmalloc;
 
     /// Allows reclamation only outside critical sections with interrupts enabled.
     ///
@@ -260,13 +267,15 @@ mod tests {
         let queue = Arc::new(ReleaseQueue::new());
         let finished = Arc::new(AtomicUsize::new(0));
         let mut workers = Vec::new();
-        for producer in 0..4 {
+        let tokens = vmalloc::test_tokens::<256>();
+        for chunk in tokens.chunks_exact(64) {
             let queue = Arc::clone(&queue);
             let finished = Arc::clone(&finished);
+            let chunk = chunk.to_vec();
             workers.push(std::thread::spawn(move || {
-                for index in 0..64 {
+                for token in chunk {
                     queue.push(Box::new(StackRelease {
-                        address: va!(producer * 64 + index + 1),
+                        token,
                         next: ptr::null_mut(),
                     }));
                 }
@@ -277,13 +286,13 @@ mod tests {
         let mut seen = Vec::new();
         while finished.load(Ordering::Acquire) != 4 {
             assert!(std::time::Instant::now() < deadline);
-            queue.drain(|address| seen.push(address.as_usize()));
+            queue.drain(|token| seen.push(token.id()));
         }
         for worker in workers {
             worker.join().unwrap();
         }
-        queue.drain(|address| seen.push(address.as_usize()));
+        queue.drain(|token| seen.push(token.id()));
         seen.sort_unstable();
-        assert_eq!(seen, (1..=256).collect::<Vec<_>>());
+        assert_eq!(seen, tokens.map(|token| token.id()));
     }
 }

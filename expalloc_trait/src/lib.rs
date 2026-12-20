@@ -63,6 +63,16 @@ pub trait PageAllocator {
         Self::dealloc_frames(addr, 1)
     }
 
+    /// Attempts to deallocate one frame and reports whether the allocator accepted the request.
+    ///
+    /// The same requirements as [`Self::dealloc_frame`] apply. The default calls that method and
+    /// returns `true` if it returns normally. Allocators that can reject a deallocation without
+    /// panicking may override this method to return `false` instead.
+    fn try_dealloc_frame(addr: PhysAddr) -> bool {
+        Self::dealloc_frame(addr);
+        true
+    }
+
     /// Deallocates a contiguous run of physical frames.
     ///
     /// `addr` and `page_count` must exactly match the starting address and frame count of a live

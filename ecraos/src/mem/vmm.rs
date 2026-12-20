@@ -599,8 +599,8 @@ pub(super) fn use_formal_page_table_allocator() {
     }
 }
 
-/// The buddy-backed allocator for kernel page-table frames.
-struct FormalPageAllocator;
+/// The buddy-backed allocator for kernel page tables and vmalloc backing frames.
+pub(super) struct FormalPageAllocator;
 
 /// Page-table frame allocation, deallocation, and direct mapping access.
 impl PageAllocator for FormalPageAllocator {
@@ -630,6 +630,15 @@ impl PageAllocator for FormalPageAllocator {
     /// The frame must belong to this allocator, including registered early allocations.
     fn dealloc_frame(addr: PhysAddr) {
         allocs::palloc::dealloc_frame(addr).unwrap();
+    }
+
+    /// Reports a rejected release to vmalloc without panicking.
+    fn try_dealloc_frame(addr: PhysAddr) -> bool {
+        if let Err(error) = allocs::palloc::dealloc_frame(addr) {
+            log::error!("palloc deallocation failed frame={addr:#x}: {error:?}");
+            return false;
+        }
+        true
     }
 
     /// Releases contiguous physical page-table frames to the buddy allocator.

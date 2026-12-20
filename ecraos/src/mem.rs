@@ -195,8 +195,7 @@ pub(crate) unsafe fn init_after_enable_vmm() {
     vmm::use_formal_page_table_allocator();
 
     // Initialize the VMAllocator, and add the BSP stack/percpu area to it.
-    let page_size_shift = vmm::page_size_shift();
-    allocs::vmalloc::init_vmalloc(vmm::vmalloc_area(), page_size_shift);
+    allocs::vmalloc::init_global(vmm::vmalloc_area());
 
     let early_bsp_stack = early::bsp_stack();
     allocs::vmalloc::register_external_range(

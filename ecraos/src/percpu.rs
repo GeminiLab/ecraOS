@@ -109,7 +109,7 @@ pub(crate) fn alloc_percpu_area_for_ap(ap_count: usize) {
         )
         .expect("failed to allocate percpu area");
 
-        percpu_area_bases.push(percpu_area.start);
+        percpu_area_bases.push(percpu_area.range().start);
     }
 
     PERCPU_AREAS.init_once(percpu_area_bases.into_boxed_slice());
