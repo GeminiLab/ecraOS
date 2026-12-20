@@ -109,7 +109,7 @@
 <a href=#109 id=109 data-nosnippet>109</a>        )
 <a href=#110 id=110 data-nosnippet>110</a>        .expect(<span class="string">"failed to allocate percpu area"</span>);
 <a href=#111 id=111 data-nosnippet>111</a>
-<a href=#112 id=112 data-nosnippet>112</a>        percpu_area_bases.push(percpu_area.start);
+<a href=#112 id=112 data-nosnippet>112</a>        percpu_area_bases.push(percpu_area.range().start);
 <a href=#113 id=113 data-nosnippet>113</a>    }
 <a href=#114 id=114 data-nosnippet>114</a>
 <a href=#115 id=115 data-nosnippet>115</a>    PERCPU_AREAS.init_once(percpu_area_bases.into_boxed_slice());

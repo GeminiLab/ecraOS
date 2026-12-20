@@ -20,10 +20,10 @@
 <a href=#20 id=20 data-nosnippet>20</a>///
 <a href=#21 id=21 data-nosnippet>21</a>/// Arbitrary final TaskRef drops can enqueue this node without allocating under an IRQ guard.
 <a href=#22 id=22 data-nosnippet>22</a></span><span class="kw">struct </span>StackRelease {
-<a href=#23 id=23 data-nosnippet>23</a>    <span class="doccomment">/// The usable allocation start for high-level deallocation.
+<a href=#23 id=23 data-nosnippet>23</a>    <span class="doccomment">/// The reservation to release when the context permits waiting for invalidation.
 <a href=#24 id=24 data-nosnippet>24</a>    ///
 <a href=#25 id=25 data-nosnippet>25</a>    /// Vmalloc retains the full reservation and physical backing until completion.
-<a href=#26 id=26 data-nosnippet>26</a>    </span>address: VirtAddr,
+<a href=#26 id=26 data-nosnippet>26</a>    </span>token: vmalloc::VMAllocToken,
 <a href=#27 id=27 data-nosnippet>27</a>    <span class="doccomment">/// The next owned node in the detached release batch.
 <a href=#28 id=28 data-nosnippet>28</a>    ///
 <a href=#29 id=29 data-nosnippet>29</a>    /// Producers write this before publishing their node with Release ordering.
@@ -75,13 +75,13 @@
 <a href=#75 id=75 data-nosnippet>75</a>    ///
 <a href=#76 id=76 data-nosnippet>76</a>    /// Acquire observes each producer's initialized node and link. A concurrent consumer owns a
 <a href=#77 id=77 data-nosnippet>77</a>    /// separate batch, so no node can be released twice.
-<a href=#78 id=78 data-nosnippet>78</a>    </span><span class="kw">fn </span>drain(<span class="kw-2">&amp;</span><span class="self">self</span>, <span class="kw-2">mut </span>release: <span class="kw">impl </span>FnMut(VirtAddr)) {
+<a href=#78 id=78 data-nosnippet>78</a>    </span><span class="kw">fn </span>drain(<span class="kw-2">&amp;</span><span class="self">self</span>, <span class="kw-2">mut </span>release: <span class="kw">impl </span>FnMut(vmalloc::VMAllocToken)) {
 <a href=#79 id=79 data-nosnippet>79</a>        <span class="kw">let </span><span class="kw-2">mut </span>next = <span class="self">self</span>.head.swap(ptr::null_mut(), Ordering::AcqRel);
 <a href=#80 id=80 data-nosnippet>80</a>        <span class="kw">while </span>!next.is_null() {
 <a href=#81 id=81 data-nosnippet>81</a>            <span class="comment">// SAFETY: Atomic detachment transferred ownership of this complete chain to us.
 <a href=#82 id=82 data-nosnippet>82</a>            </span><span class="kw">let </span>node = <span class="kw">unsafe </span>{ Box::from_raw(next) };
 <a href=#83 id=83 data-nosnippet>83</a>            next = node.next;
-<a href=#84 id=84 data-nosnippet>84</a>            release(node.address);
+<a href=#84 id=84 data-nosnippet>84</a>            release(node.token);
 <a href=#85 id=85 data-nosnippet>85</a>        }
 <a href=#86 id=86 data-nosnippet>86</a>    }
 <a href=#87 id=87 data-nosnippet>87</a>}
@@ -107,9 +107,9 @@
 <a href=#107 id=107 data-nosnippet>107</a>        <span class="kw">return</span>;
 <a href=#108 id=108 data-nosnippet>108</a>    }
 <a href=#109 id=109 data-nosnippet>109</a>    <span class="kw">let </span>_guard = kernel_guard::NoPreempt::new();
-<a href=#110 id=110 data-nosnippet>110</a>    RELEASE_QUEUE.drain(|address| {
-<a href=#111 id=111 data-nosnippet>111</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(error) = vmalloc::dealloc_range(address) {
-<a href=#112 id=112 data-nosnippet>112</a>            <span class="macro">log::error!</span>(<span class="string">"stack release retained reservation at {address:#x}: {error:?}"</span>);
+<a href=#110 id=110 data-nosnippet>110</a>    RELEASE_QUEUE.drain(|token| {
+<a href=#111 id=111 data-nosnippet>111</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(error) = vmalloc::dealloc_range(token) {
+<a href=#112 id=112 data-nosnippet>112</a>            <span class="macro">log::error!</span>(<span class="string">"stack release failed for {:#x}: {error:?}"</span>, token.range());
 <a href=#113 id=113 data-nosnippet>113</a>        }
 <a href=#114 id=114 data-nosnippet>114</a>    });
 <a href=#115 id=115 data-nosnippet>115</a>}
@@ -156,135 +156,144 @@
 <a href=#156 id=156 data-nosnippet>156</a>    /// value. The returned stack owns its vmalloc reservation until it is dropped.
 <a href=#157 id=157 data-nosnippet>157</a>    </span><span class="kw">pub fn </span>allocate_with_size(size: usize) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, vmalloc::VMAllocError&gt; {
 <a href=#158 id=158 data-nosnippet>158</a>        <span class="kw">let </span>page_count = vmm::page_count_for_bytes(size);
-<a href=#159 id=159 data-nosnippet>159</a>        <span class="kw">let </span>range = vmalloc::alloc_range_and_map_alloc(page_count, <span class="number">1</span>, KERNEL_STACK_MAPPING_FLAGS)<span class="question-mark">?</span>;
+<a href=#159 id=159 data-nosnippet>159</a>        <span class="kw">let </span>token = vmalloc::alloc_range_and_map_alloc(page_count, <span class="number">1</span>, KERNEL_STACK_MAPPING_FLAGS)<span class="question-mark">?</span>;
 <a href=#160 id=160 data-nosnippet>160</a>
-<a href=#161 id=161 data-nosnippet>161</a>        <span class="prelude-val">Ok</span>(<span class="self">Self</span>::new_inner(range))
+<a href=#161 id=161 data-nosnippet>161</a>        <span class="prelude-val">Ok</span>(<span class="self">Self</span>::new_inner(token))
 <a href=#162 id=162 data-nosnippet>162</a>    }
 <a href=#163 id=163 data-nosnippet>163</a>
 <a href=#164 id=164 data-nosnippet>164</a>    <span class="doccomment">/// Adopts an existing vmalloc stack reservation.
 <a href=#165 id=165 data-nosnippet>165</a>    ///
 <a href=#166 id=166 data-nosnippet>166</a>    /// The caller must provide an allocated and mapped vmalloc range **as is**. The range will be
 <a href=#167 id=167 data-nosnippet>167</a>    /// owned and managed by the returned [`KernelStack`].
-<a href=#168 id=168 data-nosnippet>168</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>adopt_existing(mapped_range: VirtAddrRange) -&gt; <span class="self">Self </span>{
-<a href=#169 id=169 data-nosnippet>169</a>        <span class="self">Self</span>::new_inner(mapped_range)
-<a href=#170 id=170 data-nosnippet>170</a>    }
-<a href=#171 id=171 data-nosnippet>171</a>
-<a href=#172 id=172 data-nosnippet>172</a>    <span class="doccomment">/// Constructs ownership over an already-mapped guarded stack.
-<a href=#173 id=173 data-nosnippet>173</a>    ///
-<a href=#174 id=174 data-nosnippet>174</a>    /// The release node is allocated before the stack can become a current execution context.
-<a href=#175 id=175 data-nosnippet>175</a>    </span><span class="kw">fn </span>new_inner(mapped_range: VirtAddrRange) -&gt; <span class="self">Self </span>{
-<a href=#176 id=176 data-nosnippet>176</a>        <span class="macro">debug_assert!</span>(mapped_range.start.is_aligned(vmm::page_size()));
-<a href=#177 id=177 data-nosnippet>177</a>        <span class="macro">debug_assert!</span>(mapped_range.end.is_aligned(vmm::page_size()));
-<a href=#178 id=178 data-nosnippet>178</a>        <span class="macro">debug_assert!</span>(mapped_range.end.is_aligned(KERNEL_STACK_ALIGNMENT));
-<a href=#179 id=179 data-nosnippet>179</a>        <span class="self">Self </span>{
-<a href=#180 id=180 data-nosnippet>180</a>            mapped_range,
-<a href=#181 id=181 data-nosnippet>181</a>            release: <span class="prelude-val">Some</span>(Box::new(StackRelease {
-<a href=#182 id=182 data-nosnippet>182</a>                address: mapped_range.start,
-<a href=#183 id=183 data-nosnippet>183</a>                next: ptr::null_mut(),
-<a href=#184 id=184 data-nosnippet>184</a>            })),
-<a href=#185 id=185 data-nosnippet>185</a>        }
-<a href=#186 id=186 data-nosnippet>186</a>    }
-<a href=#187 id=187 data-nosnippet>187</a>
-<a href=#188 id=188 data-nosnippet>188</a>    <span class="doccomment">/// Returns the initial stack boundary.
-<a href=#189 id=189 data-nosnippet>189</a>    ///
-<a href=#190 id=190 data-nosnippet>190</a>    /// The semantic virtual address is aligned for both supported Rust ABIs.
-<a href=#191 id=191 data-nosnippet>191</a>    </span><span class="kw">pub const fn </span>top(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; VirtAddr {
-<a href=#192 id=192 data-nosnippet>192</a>        <span class="self">self</span>.mapped_range.end
-<a href=#193 id=193 data-nosnippet>193</a>    }
-<a href=#194 id=194 data-nosnippet>194</a>
-<a href=#195 id=195 data-nosnippet>195</a>    <span class="doccomment">/// Returns the first mapped usable stack address.
-<a href=#196 id=196 data-nosnippet>196</a>    ///
-<a href=#197 id=197 data-nosnippet>197</a>    /// This boundary identifies the owned vmalloc allocation and lies one page above the low guard.
-<a href=#198 id=198 data-nosnippet>198</a>    </span><span class="kw">pub const fn </span>mapped_start(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; VirtAddr {
-<a href=#199 id=199 data-nosnippet>199</a>        <span class="self">self</span>.mapped_range.start
-<a href=#200 id=200 data-nosnippet>200</a>    }
-<a href=#201 id=201 data-nosnippet>201</a>}
+<a href=#168 id=168 data-nosnippet>168</a>    ///
+<a href=#169 id=169 data-nosnippet>169</a>    /// # Panics
+<a href=#170 id=170 data-nosnippet>170</a>    ///
+<a href=#171 id=171 data-nosnippet>171</a>    /// Panics if vmalloc does not record a reservation with exactly these usable bounds.
+<a href=#172 id=172 data-nosnippet>172</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>adopt_existing(mapped_range: VirtAddrRange) -&gt; <span class="self">Self </span>{
+<a href=#173 id=173 data-nosnippet>173</a>        <span class="kw">let </span>token =
+<a href=#174 id=174 data-nosnippet>174</a>            vmalloc::token_for_addr(mapped_range.start).expect(<span class="string">"boot stack is not reserved"</span>);
+<a href=#175 id=175 data-nosnippet>175</a>        <span class="macro">assert_eq!</span>(token.range(), mapped_range, <span class="string">"boot stack bounds differ"</span>);
+<a href=#176 id=176 data-nosnippet>176</a>        <span class="self">Self</span>::new_inner(token)
+<a href=#177 id=177 data-nosnippet>177</a>    }
+<a href=#178 id=178 data-nosnippet>178</a>
+<a href=#179 id=179 data-nosnippet>179</a>    <span class="doccomment">/// Constructs ownership over an already-mapped guarded stack.
+<a href=#180 id=180 data-nosnippet>180</a>    ///
+<a href=#181 id=181 data-nosnippet>181</a>    /// The release node is allocated before the stack can become a current execution context.
+<a href=#182 id=182 data-nosnippet>182</a>    </span><span class="kw">fn </span>new_inner(token: vmalloc::VMAllocToken) -&gt; <span class="self">Self </span>{
+<a href=#183 id=183 data-nosnippet>183</a>        <span class="kw">let </span>mapped_range = token.range();
+<a href=#184 id=184 data-nosnippet>184</a>        <span class="macro">debug_assert!</span>(mapped_range.start.is_aligned(vmm::page_size()));
+<a href=#185 id=185 data-nosnippet>185</a>        <span class="macro">debug_assert!</span>(mapped_range.end.is_aligned(vmm::page_size()));
+<a href=#186 id=186 data-nosnippet>186</a>        <span class="macro">debug_assert!</span>(mapped_range.end.is_aligned(KERNEL_STACK_ALIGNMENT));
+<a href=#187 id=187 data-nosnippet>187</a>        <span class="self">Self </span>{
+<a href=#188 id=188 data-nosnippet>188</a>            mapped_range,
+<a href=#189 id=189 data-nosnippet>189</a>            release: <span class="prelude-val">Some</span>(Box::new(StackRelease {
+<a href=#190 id=190 data-nosnippet>190</a>                token,
+<a href=#191 id=191 data-nosnippet>191</a>                next: ptr::null_mut(),
+<a href=#192 id=192 data-nosnippet>192</a>            })),
+<a href=#193 id=193 data-nosnippet>193</a>        }
+<a href=#194 id=194 data-nosnippet>194</a>    }
+<a href=#195 id=195 data-nosnippet>195</a>
+<a href=#196 id=196 data-nosnippet>196</a>    <span class="doccomment">/// Returns the initial stack boundary.
+<a href=#197 id=197 data-nosnippet>197</a>    ///
+<a href=#198 id=198 data-nosnippet>198</a>    /// The semantic virtual address is aligned for both supported Rust ABIs.
+<a href=#199 id=199 data-nosnippet>199</a>    </span><span class="kw">pub const fn </span>top(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; VirtAddr {
+<a href=#200 id=200 data-nosnippet>200</a>        <span class="self">self</span>.mapped_range.end
+<a href=#201 id=201 data-nosnippet>201</a>    }
 <a href=#202 id=202 data-nosnippet>202</a>
-<a href=#203 id=203 data-nosnippet>203</a><span class="kw">impl </span>Drop <span class="kw">for </span>KernelStack {
-<a href=#204 id=204 data-nosnippet>204</a>    <span class="doccomment">/// Releases the owned vmalloc mapping and backing pages.
-<a href=#205 id=205 data-nosnippet>205</a>    ///
-<a href=#206 id=206 data-nosnippet>206</a>    /// The containing task guarantees that this destructor cannot run while the stack is current.
-<a href=#207 id=207 data-nosnippet>207</a>    /// Remote completion precedes release of both backing and the complete guarded reservation.
-<a href=#208 id=208 data-nosnippet>208</a>    </span><span class="kw">fn </span>drop(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#209 id=209 data-nosnippet>209</a>        <span class="kw">let </span>node = <span class="self">self
-<a href=#210 id=210 data-nosnippet>210</a>            </span>.release
-<a href=#211 id=211 data-nosnippet>211</a>            .take()
-<a href=#212 id=212 data-nosnippet>212</a>            .expect(<span class="string">"stack release ownership already transferred"</span>);
-<a href=#213 id=213 data-nosnippet>213</a>        <span class="kw">if </span>can_release(exarch::trap::local_enabled(), preempt::depth()) {
-<a href=#214 id=214 data-nosnippet>214</a>            <span class="kw">let </span>_guard = kernel_guard::NoPreempt::new();
-<a href=#215 id=215 data-nosnippet>215</a>            <span class="kw">if let </span><span class="prelude-val">Err</span>(error) = vmalloc::dealloc_range(<span class="self">self</span>.mapped_start()) {
-<a href=#216 id=216 data-nosnippet>216</a>                <span class="macro">log::error!</span>(
-<a href=#217 id=217 data-nosnippet>217</a>                    <span class="string">"stack release retained reservation at {:#x}: {error:?}"</span>,
-<a href=#218 id=218 data-nosnippet>218</a>                    <span class="self">self</span>.mapped_start()
-<a href=#219 id=219 data-nosnippet>219</a>                );
-<a href=#220 id=220 data-nosnippet>220</a>            }
-<a href=#221 id=221 data-nosnippet>221</a>        } <span class="kw">else </span>{
-<a href=#222 id=222 data-nosnippet>222</a>            RELEASE_QUEUE.push(node);
-<a href=#223 id=223 data-nosnippet>223</a>        }
-<a href=#224 id=224 data-nosnippet>224</a>    }
-<a href=#225 id=225 data-nosnippet>225</a>}
-<a href=#226 id=226 data-nosnippet>226</a>
-<a href=#227 id=227 data-nosnippet>227</a><span class="doccomment">/// Stack-release context tests.
-<a href=#228 id=228 data-nosnippet>228</a>///
-<a href=#229 id=229 data-nosnippet>229</a>/// A final TaskRef drop can occur under an IRQ-saving guard and must defer synchronous completion.
-<a href=#230 id=230 data-nosnippet>230</a></span><span class="attr">#[cfg(test)]
-<a href=#231 id=231 data-nosnippet>231</a></span><span class="kw">mod </span>tests {
-<a href=#232 id=232 data-nosnippet>232</a>    <span class="kw">use </span>alloc::{boxed::Box, vec::Vec};
-<a href=#233 id=233 data-nosnippet>233</a>    <span class="kw">use </span>core::{
-<a href=#234 id=234 data-nosnippet>234</a>        ptr,
-<a href=#235 id=235 data-nosnippet>235</a>        sync::atomic::{AtomicUsize, Ordering},
-<a href=#236 id=236 data-nosnippet>236</a>        time::Duration,
-<a href=#237 id=237 data-nosnippet>237</a>    };
-<a href=#238 id=238 data-nosnippet>238</a>    <span class="kw">use </span>std::sync::Arc;
-<a href=#239 id=239 data-nosnippet>239</a>
-<a href=#240 id=240 data-nosnippet>240</a>    <span class="kw">use </span>memory_addr::va;
-<a href=#241 id=241 data-nosnippet>241</a>
-<a href=#242 id=242 data-nosnippet>242</a>    <span class="kw">use super</span>::{ReleaseQueue, StackRelease, can_release};
-<a href=#243 id=243 data-nosnippet>243</a>
-<a href=#244 id=244 data-nosnippet>244</a>    <span class="doccomment">/// Allows reclamation only outside critical sections with interrupts enabled.
-<a href=#245 id=245 data-nosnippet>245</a>    ///
-<a href=#246 id=246 data-nosnippet>246</a>    /// This covers context handoff, arbitrary TaskRef drops and ordinary task execution.
-<a href=#247 id=247 data-nosnippet>247</a>    </span><span class="attr">#[test]
-<a href=#248 id=248 data-nosnippet>248</a>    </span><span class="kw">fn </span>defers_unsafe_release_contexts() {
-<a href=#249 id=249 data-nosnippet>249</a>        <span class="macro">assert!</span>(can_release(<span class="bool-val">true</span>, <span class="number">0</span>));
-<a href=#250 id=250 data-nosnippet>250</a>        <span class="macro">assert!</span>(!can_release(<span class="bool-val">false</span>, <span class="number">0</span>));
-<a href=#251 id=251 data-nosnippet>251</a>        <span class="macro">assert!</span>(!can_release(<span class="bool-val">true</span>, <span class="number">1</span>));
-<a href=#252 id=252 data-nosnippet>252</a>        <span class="macro">assert!</span>(!can_release(<span class="bool-val">false</span>, <span class="number">1</span>));
-<a href=#253 id=253 data-nosnippet>253</a>    }
-<a href=#254 id=254 data-nosnippet>254</a>
-<a href=#255 id=255 data-nosnippet>255</a>    <span class="doccomment">/// Transfers each retired reservation exactly once while producers and consumers race.
-<a href=#256 id=256 data-nosnippet>256</a>    ///
-<a href=#257 id=257 data-nosnippet>257</a>    /// The real allocation-free intrusive queue is exercised without privileged stack deallocation.
-<a href=#258 id=258 data-nosnippet>258</a>    </span><span class="attr">#[test]
-<a href=#259 id=259 data-nosnippet>259</a>    </span><span class="kw">fn </span>concurrent_release_nodes_are_owned_once() {
-<a href=#260 id=260 data-nosnippet>260</a>        <span class="kw">let </span>queue = Arc::new(ReleaseQueue::new());
-<a href=#261 id=261 data-nosnippet>261</a>        <span class="kw">let </span>finished = Arc::new(AtomicUsize::new(<span class="number">0</span>));
-<a href=#262 id=262 data-nosnippet>262</a>        <span class="kw">let </span><span class="kw-2">mut </span>workers = Vec::new();
-<a href=#263 id=263 data-nosnippet>263</a>        <span class="kw">for </span>producer <span class="kw">in </span><span class="number">0</span>..<span class="number">4 </span>{
-<a href=#264 id=264 data-nosnippet>264</a>            <span class="kw">let </span>queue = Arc::clone(<span class="kw-2">&amp;</span>queue);
-<a href=#265 id=265 data-nosnippet>265</a>            <span class="kw">let </span>finished = Arc::clone(<span class="kw-2">&amp;</span>finished);
-<a href=#266 id=266 data-nosnippet>266</a>            workers.push(std::thread::spawn(<span class="kw">move </span>|| {
-<a href=#267 id=267 data-nosnippet>267</a>                <span class="kw">for </span>index <span class="kw">in </span><span class="number">0</span>..<span class="number">64 </span>{
-<a href=#268 id=268 data-nosnippet>268</a>                    queue.push(Box::new(StackRelease {
-<a href=#269 id=269 data-nosnippet>269</a>                        address: <span class="macro">va!</span>(producer * <span class="number">64 </span>+ index + <span class="number">1</span>),
-<a href=#270 id=270 data-nosnippet>270</a>                        next: ptr::null_mut(),
-<a href=#271 id=271 data-nosnippet>271</a>                    }));
-<a href=#272 id=272 data-nosnippet>272</a>                }
-<a href=#273 id=273 data-nosnippet>273</a>                finished.fetch_add(<span class="number">1</span>, Ordering::Release);
-<a href=#274 id=274 data-nosnippet>274</a>            }));
-<a href=#275 id=275 data-nosnippet>275</a>        }
-<a href=#276 id=276 data-nosnippet>276</a>        <span class="kw">let </span>deadline = std::time::Instant::now() + Duration::from_secs(<span class="number">2</span>);
-<a href=#277 id=277 data-nosnippet>277</a>        <span class="kw">let </span><span class="kw-2">mut </span>seen = Vec::new();
-<a href=#278 id=278 data-nosnippet>278</a>        <span class="kw">while </span>finished.load(Ordering::Acquire) != <span class="number">4 </span>{
-<a href=#279 id=279 data-nosnippet>279</a>            <span class="macro">assert!</span>(std::time::Instant::now() &lt; deadline);
-<a href=#280 id=280 data-nosnippet>280</a>            queue.drain(|address| seen.push(address.as_usize()));
-<a href=#281 id=281 data-nosnippet>281</a>        }
-<a href=#282 id=282 data-nosnippet>282</a>        <span class="kw">for </span>worker <span class="kw">in </span>workers {
-<a href=#283 id=283 data-nosnippet>283</a>            worker.join().unwrap();
+<a href=#203 id=203 data-nosnippet>203</a>    <span class="doccomment">/// Returns the first mapped usable stack address.
+<a href=#204 id=204 data-nosnippet>204</a>    ///
+<a href=#205 id=205 data-nosnippet>205</a>    /// This address lies one page above the low guard.
+<a href=#206 id=206 data-nosnippet>206</a>    </span><span class="kw">pub const fn </span>mapped_start(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; VirtAddr {
+<a href=#207 id=207 data-nosnippet>207</a>        <span class="self">self</span>.mapped_range.start
+<a href=#208 id=208 data-nosnippet>208</a>    }
+<a href=#209 id=209 data-nosnippet>209</a>}
+<a href=#210 id=210 data-nosnippet>210</a>
+<a href=#211 id=211 data-nosnippet>211</a><span class="kw">impl </span>Drop <span class="kw">for </span>KernelStack {
+<a href=#212 id=212 data-nosnippet>212</a>    <span class="doccomment">/// Releases the owned vmalloc mapping and backing pages.
+<a href=#213 id=213 data-nosnippet>213</a>    ///
+<a href=#214 id=214 data-nosnippet>214</a>    /// The containing task guarantees that this destructor cannot run while the stack is current.
+<a href=#215 id=215 data-nosnippet>215</a>    /// Remote completion precedes release of both backing and the complete guarded reservation.
+<a href=#216 id=216 data-nosnippet>216</a>    </span><span class="kw">fn </span>drop(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#217 id=217 data-nosnippet>217</a>        <span class="kw">let </span>node = <span class="self">self
+<a href=#218 id=218 data-nosnippet>218</a>            </span>.release
+<a href=#219 id=219 data-nosnippet>219</a>            .take()
+<a href=#220 id=220 data-nosnippet>220</a>            .expect(<span class="string">"stack release ownership already transferred"</span>);
+<a href=#221 id=221 data-nosnippet>221</a>        <span class="kw">if </span>can_release(exarch::trap::local_enabled(), preempt::depth()) {
+<a href=#222 id=222 data-nosnippet>222</a>            <span class="kw">let </span>_guard = kernel_guard::NoPreempt::new();
+<a href=#223 id=223 data-nosnippet>223</a>            <span class="kw">if let </span><span class="prelude-val">Err</span>(error) = vmalloc::dealloc_range(node.token) {
+<a href=#224 id=224 data-nosnippet>224</a>                <span class="macro">log::error!</span>(
+<a href=#225 id=225 data-nosnippet>225</a>                    <span class="string">"stack release failed at {:#x}: {error:?}"</span>,
+<a href=#226 id=226 data-nosnippet>226</a>                    <span class="self">self</span>.mapped_start()
+<a href=#227 id=227 data-nosnippet>227</a>                );
+<a href=#228 id=228 data-nosnippet>228</a>            }
+<a href=#229 id=229 data-nosnippet>229</a>        } <span class="kw">else </span>{
+<a href=#230 id=230 data-nosnippet>230</a>            RELEASE_QUEUE.push(node);
+<a href=#231 id=231 data-nosnippet>231</a>        }
+<a href=#232 id=232 data-nosnippet>232</a>    }
+<a href=#233 id=233 data-nosnippet>233</a>}
+<a href=#234 id=234 data-nosnippet>234</a>
+<a href=#235 id=235 data-nosnippet>235</a><span class="doccomment">/// Stack-release context tests.
+<a href=#236 id=236 data-nosnippet>236</a>///
+<a href=#237 id=237 data-nosnippet>237</a>/// A final TaskRef drop can occur under an IRQ-saving guard and must defer synchronous completion.
+<a href=#238 id=238 data-nosnippet>238</a></span><span class="attr">#[cfg(test)]
+<a href=#239 id=239 data-nosnippet>239</a></span><span class="kw">mod </span>tests {
+<a href=#240 id=240 data-nosnippet>240</a>    <span class="kw">use </span>alloc::{boxed::Box, vec::Vec};
+<a href=#241 id=241 data-nosnippet>241</a>    <span class="kw">use </span>core::{
+<a href=#242 id=242 data-nosnippet>242</a>        ptr,
+<a href=#243 id=243 data-nosnippet>243</a>        sync::atomic::{AtomicUsize, Ordering},
+<a href=#244 id=244 data-nosnippet>244</a>        time::Duration,
+<a href=#245 id=245 data-nosnippet>245</a>    };
+<a href=#246 id=246 data-nosnippet>246</a>    <span class="kw">use </span>std::sync::Arc;
+<a href=#247 id=247 data-nosnippet>247</a>
+<a href=#248 id=248 data-nosnippet>248</a>    <span class="kw">use super</span>::{ReleaseQueue, StackRelease, can_release};
+<a href=#249 id=249 data-nosnippet>249</a>    <span class="kw">use </span><span class="kw">crate</span>::mem::allocs::vmalloc;
+<a href=#250 id=250 data-nosnippet>250</a>
+<a href=#251 id=251 data-nosnippet>251</a>    <span class="doccomment">/// Allows reclamation only outside critical sections with interrupts enabled.
+<a href=#252 id=252 data-nosnippet>252</a>    ///
+<a href=#253 id=253 data-nosnippet>253</a>    /// This covers context handoff, arbitrary TaskRef drops and ordinary task execution.
+<a href=#254 id=254 data-nosnippet>254</a>    </span><span class="attr">#[test]
+<a href=#255 id=255 data-nosnippet>255</a>    </span><span class="kw">fn </span>defers_unsafe_release_contexts() {
+<a href=#256 id=256 data-nosnippet>256</a>        <span class="macro">assert!</span>(can_release(<span class="bool-val">true</span>, <span class="number">0</span>));
+<a href=#257 id=257 data-nosnippet>257</a>        <span class="macro">assert!</span>(!can_release(<span class="bool-val">false</span>, <span class="number">0</span>));
+<a href=#258 id=258 data-nosnippet>258</a>        <span class="macro">assert!</span>(!can_release(<span class="bool-val">true</span>, <span class="number">1</span>));
+<a href=#259 id=259 data-nosnippet>259</a>        <span class="macro">assert!</span>(!can_release(<span class="bool-val">false</span>, <span class="number">1</span>));
+<a href=#260 id=260 data-nosnippet>260</a>    }
+<a href=#261 id=261 data-nosnippet>261</a>
+<a href=#262 id=262 data-nosnippet>262</a>    <span class="doccomment">/// Transfers each retired reservation exactly once while producers and consumers race.
+<a href=#263 id=263 data-nosnippet>263</a>    ///
+<a href=#264 id=264 data-nosnippet>264</a>    /// The real allocation-free intrusive queue is exercised without privileged stack deallocation.
+<a href=#265 id=265 data-nosnippet>265</a>    </span><span class="attr">#[test]
+<a href=#266 id=266 data-nosnippet>266</a>    </span><span class="kw">fn </span>concurrent_release_nodes_are_owned_once() {
+<a href=#267 id=267 data-nosnippet>267</a>        <span class="kw">let </span>queue = Arc::new(ReleaseQueue::new());
+<a href=#268 id=268 data-nosnippet>268</a>        <span class="kw">let </span>finished = Arc::new(AtomicUsize::new(<span class="number">0</span>));
+<a href=#269 id=269 data-nosnippet>269</a>        <span class="kw">let </span><span class="kw-2">mut </span>workers = Vec::new();
+<a href=#270 id=270 data-nosnippet>270</a>        <span class="kw">let </span>tokens = vmalloc::test_tokens::&lt;<span class="number">256</span>&gt;();
+<a href=#271 id=271 data-nosnippet>271</a>        <span class="kw">for </span>chunk <span class="kw">in </span>tokens.chunks_exact(<span class="number">64</span>) {
+<a href=#272 id=272 data-nosnippet>272</a>            <span class="kw">let </span>queue = Arc::clone(<span class="kw-2">&amp;</span>queue);
+<a href=#273 id=273 data-nosnippet>273</a>            <span class="kw">let </span>finished = Arc::clone(<span class="kw-2">&amp;</span>finished);
+<a href=#274 id=274 data-nosnippet>274</a>            <span class="kw">let </span>chunk = chunk.to_vec();
+<a href=#275 id=275 data-nosnippet>275</a>            workers.push(std::thread::spawn(<span class="kw">move </span>|| {
+<a href=#276 id=276 data-nosnippet>276</a>                <span class="kw">for </span>token <span class="kw">in </span>chunk {
+<a href=#277 id=277 data-nosnippet>277</a>                    queue.push(Box::new(StackRelease {
+<a href=#278 id=278 data-nosnippet>278</a>                        token,
+<a href=#279 id=279 data-nosnippet>279</a>                        next: ptr::null_mut(),
+<a href=#280 id=280 data-nosnippet>280</a>                    }));
+<a href=#281 id=281 data-nosnippet>281</a>                }
+<a href=#282 id=282 data-nosnippet>282</a>                finished.fetch_add(<span class="number">1</span>, Ordering::Release);
+<a href=#283 id=283 data-nosnippet>283</a>            }));
 <a href=#284 id=284 data-nosnippet>284</a>        }
-<a href=#285 id=285 data-nosnippet>285</a>        queue.drain(|address| seen.push(address.as_usize()));
-<a href=#286 id=286 data-nosnippet>286</a>        seen.sort_unstable();
-<a href=#287 id=287 data-nosnippet>287</a>        <span class="macro">assert_eq!</span>(seen, (<span class="number">1</span>..=<span class="number">256</span>).collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;());
-<a href=#288 id=288 data-nosnippet>288</a>    }
-<a href=#289 id=289 data-nosnippet>289</a>}
+<a href=#285 id=285 data-nosnippet>285</a>        <span class="kw">let </span>deadline = std::time::Instant::now() + Duration::from_secs(<span class="number">2</span>);
+<a href=#286 id=286 data-nosnippet>286</a>        <span class="kw">let </span><span class="kw-2">mut </span>seen = Vec::new();
+<a href=#287 id=287 data-nosnippet>287</a>        <span class="kw">while </span>finished.load(Ordering::Acquire) != <span class="number">4 </span>{
+<a href=#288 id=288 data-nosnippet>288</a>            <span class="macro">assert!</span>(std::time::Instant::now() &lt; deadline);
+<a href=#289 id=289 data-nosnippet>289</a>            queue.drain(|token| seen.push(token.id()));
+<a href=#290 id=290 data-nosnippet>290</a>        }
+<a href=#291 id=291 data-nosnippet>291</a>        <span class="kw">for </span>worker <span class="kw">in </span>workers {
+<a href=#292 id=292 data-nosnippet>292</a>            worker.join().unwrap();
+<a href=#293 id=293 data-nosnippet>293</a>        }
+<a href=#294 id=294 data-nosnippet>294</a>        queue.drain(|token| seen.push(token.id()));
+<a href=#295 id=295 data-nosnippet>295</a>        seen.sort_unstable();
+<a href=#296 id=296 data-nosnippet>296</a>        <span class="macro">assert_eq!</span>(seen, tokens.map(|token| token.id()));
+<a href=#297 id=297 data-nosnippet>297</a>    }
+<a href=#298 id=298 data-nosnippet>298</a>}
 </code></pre></div></section></main></body></html>

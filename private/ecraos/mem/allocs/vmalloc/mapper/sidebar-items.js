@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MappingBatchError"],"trait":["Mapper","MappingBatch"]};

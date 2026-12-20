@@ -599,8 +599,8 @@
 <a href=#599 id=599 data-nosnippet>599</a>    }
 <a href=#600 id=600 data-nosnippet>600</a>}
 <a href=#601 id=601 data-nosnippet>601</a>
-<a href=#602 id=602 data-nosnippet>602</a><span class="doccomment">/// The buddy-backed allocator for kernel page-table frames.
-<a href=#603 id=603 data-nosnippet>603</a></span><span class="kw">struct </span>FormalPageAllocator;
+<a href=#602 id=602 data-nosnippet>602</a><span class="doccomment">/// The buddy-backed allocator for kernel page tables and vmalloc backing frames.
+<a href=#603 id=603 data-nosnippet>603</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">struct </span>FormalPageAllocator;
 <a href=#604 id=604 data-nosnippet>604</a>
 <a href=#605 id=605 data-nosnippet>605</a><span class="doccomment">/// Page-table frame allocation, deallocation, and direct mapping access.
 <a href=#606 id=606 data-nosnippet>606</a></span><span class="kw">impl </span>PageAllocator <span class="kw">for </span>FormalPageAllocator {
@@ -632,18 +632,27 @@
 <a href=#632 id=632 data-nosnippet>632</a>        allocs::palloc::dealloc_frame(addr).unwrap();
 <a href=#633 id=633 data-nosnippet>633</a>    }
 <a href=#634 id=634 data-nosnippet>634</a>
-<a href=#635 id=635 data-nosnippet>635</a>    <span class="doccomment">/// Releases contiguous physical page-table frames to the buddy allocator.
-<a href=#636 id=636 data-nosnippet>636</a>    ///
-<a href=#637 id=637 data-nosnippet>637</a>    /// The address and count must match an allocation adopted or created by this allocator.
-<a href=#638 id=638 data-nosnippet>638</a>    </span><span class="kw">fn </span>dealloc_frames(addr: PhysAddr, page_count: usize) {
-<a href=#639 id=639 data-nosnippet>639</a>        allocs::palloc::dealloc_frames(addr, page_count).unwrap();
-<a href=#640 id=640 data-nosnippet>640</a>    }
-<a href=#641 id=641 data-nosnippet>641</a>
-<a href=#642 id=642 data-nosnippet>642</a>    <span class="doccomment">/// Translates a physical page-table address through the kernel direct map.
-<a href=#643 id=643 data-nosnippet>643</a>    ///
-<a href=#644 id=644 data-nosnippet>644</a>    /// The early page table must already provide direct-map access to the frame.
-<a href=#645 id=645 data-nosnippet>645</a>    </span><span class="kw">fn </span>phys_to_virt(addr: PhysAddr) -&gt; VirtAddr {
-<a href=#646 id=646 data-nosnippet>646</a>        VirtAddr::from_usize(addr.as_usize() + direct_mapping_offset())
-<a href=#647 id=647 data-nosnippet>647</a>    }
-<a href=#648 id=648 data-nosnippet>648</a>}
+<a href=#635 id=635 data-nosnippet>635</a>    <span class="doccomment">/// Reports a rejected release to vmalloc without panicking.
+<a href=#636 id=636 data-nosnippet>636</a>    </span><span class="kw">fn </span>try_dealloc_frame(addr: PhysAddr) -&gt; bool {
+<a href=#637 id=637 data-nosnippet>637</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(error) = allocs::palloc::dealloc_frame(addr) {
+<a href=#638 id=638 data-nosnippet>638</a>            <span class="macro">log::error!</span>(<span class="string">"palloc deallocation failed frame={addr:#x}: {error:?}"</span>);
+<a href=#639 id=639 data-nosnippet>639</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#640 id=640 data-nosnippet>640</a>        }
+<a href=#641 id=641 data-nosnippet>641</a>        <span class="bool-val">true
+<a href=#642 id=642 data-nosnippet>642</a>    </span>}
+<a href=#643 id=643 data-nosnippet>643</a>
+<a href=#644 id=644 data-nosnippet>644</a>    <span class="doccomment">/// Releases contiguous physical page-table frames to the buddy allocator.
+<a href=#645 id=645 data-nosnippet>645</a>    ///
+<a href=#646 id=646 data-nosnippet>646</a>    /// The address and count must match an allocation adopted or created by this allocator.
+<a href=#647 id=647 data-nosnippet>647</a>    </span><span class="kw">fn </span>dealloc_frames(addr: PhysAddr, page_count: usize) {
+<a href=#648 id=648 data-nosnippet>648</a>        allocs::palloc::dealloc_frames(addr, page_count).unwrap();
+<a href=#649 id=649 data-nosnippet>649</a>    }
+<a href=#650 id=650 data-nosnippet>650</a>
+<a href=#651 id=651 data-nosnippet>651</a>    <span class="doccomment">/// Translates a physical page-table address through the kernel direct map.
+<a href=#652 id=652 data-nosnippet>652</a>    ///
+<a href=#653 id=653 data-nosnippet>653</a>    /// The early page table must already provide direct-map access to the frame.
+<a href=#654 id=654 data-nosnippet>654</a>    </span><span class="kw">fn </span>phys_to_virt(addr: PhysAddr) -&gt; VirtAddr {
+<a href=#655 id=655 data-nosnippet>655</a>        VirtAddr::from_usize(addr.as_usize() + direct_mapping_offset())
+<a href=#656 id=656 data-nosnippet>656</a>    }
+<a href=#657 id=657 data-nosnippet>657</a>}
 </code></pre></div></section></main></body></html>
