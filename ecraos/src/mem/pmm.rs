@@ -384,13 +384,12 @@ pub(super) fn clone_final_regions() -> FinalRegions {
 /// Panics if the global physical memory regions table is not initialized or is using the early
 /// storage.
 pub(super) fn replace_final_regions(regions: FinalRegions) -> FinalRegions {
-    let previous = write_region_table(&PHYS_MEM_REGIONS, |table| {
+    write_region_table(&PHYS_MEM_REGIONS, |table| {
         let RuntimeRegions::Final(current) = table else {
             panic!("physical region storage is still fixed");
         };
         core::mem::replace(current, regions)
-    });
-    previous
+    })
 }
 
 /// Converts an identity-mapped kernel section range to its physical range.
