@@ -24,6 +24,9 @@ pub(crate) fn bsp_stack_range() -> VirtAddrRange {
     early::bsp_stack().alloc_range
 }
 
+/// Resolves a kernel virtual address through an identity, direct, boot-stack, or vmalloc mapping.
+///
+/// If no mapping is recognized, returns the same numerical address as a physical address.
 pub fn virt_to_phys(addr: VirtAddr) -> PhysAddr {
     try_virt_to_phys(addr).unwrap_or_else(|| PhysAddr::from_usize(addr.as_usize()))
 }

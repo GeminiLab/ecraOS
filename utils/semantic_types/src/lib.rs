@@ -288,6 +288,7 @@ fn semantic_type_impl(args: SemanticTypeArguments, input: ItemStruct) -> TokenSt
         quote! {}
     } else {
         quote! {
+            #[doc = "Creates a semantic value from its representation."]
             #[inline]
             pub const fn new(value: #repr_type) -> Self { Self(value) }
         }
@@ -296,7 +297,9 @@ fn semantic_type_impl(args: SemanticTypeArguments, input: ItemStruct) -> TokenSt
         quote! {}
     } else {
         quote! {
+            #[doc = "Conversion from the representation type to the semantic type."]
             impl ::core::convert::From<#repr_type> for #name {
+                #[doc = "Creates a semantic value from its representation."]
                 #[inline]
                 fn from(value: #repr_type) -> Self { Self::new(value) }
             }

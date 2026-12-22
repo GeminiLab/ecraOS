@@ -51,6 +51,7 @@ pub mod reloc {
     pub use exreloc::*;
 }
 
+/// Writes a line to the architecture console, including during early boot.
 #[macro_export]
 macro_rules! kprintln {
     ($($arg:tt)*) => {
@@ -58,9 +59,11 @@ macro_rules! kprintln {
     };
 }
 
+/// Kernel application entry point on the bootstrap CPU. The default returns immediately.
 #[eii]
 pub fn app_main_bsp() {}
 
+/// Kernel application entry point on each secondary CPU. The default enters the idle loop.
 #[eii]
 pub fn app_main_ap() {
     task::run_idle()
@@ -68,7 +71,7 @@ pub fn app_main_ap() {
 
 /// Calls the BSP application entry point.
 ///
-/// This trampoline function exists because testing with the current toolchain has only shown
+/// This trampoline function exists because testing with the current Rust toolchain has only shown
 /// reliable symbol generation when the `#[eii]` declaration and its caller are in the same module.
 #[inline(never)]
 pub(crate) fn run_app_main_bsp() {
@@ -77,7 +80,7 @@ pub(crate) fn run_app_main_bsp() {
 
 /// Calls the AP application entry point.
 ///
-/// This trampoline function exists because testing with the current toolchain has only shown
+/// This trampoline function exists because testing with the current Rust toolchain has only shown
 /// reliable symbol generation when the `#[eii]` declaration and its caller are in the same module.
 #[inline(never)]
 pub(crate) fn run_app_main_ap() {
