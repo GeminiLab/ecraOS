@@ -1,46 +1,41 @@
-//! Scheduling-domain metadata and CPU membership.
-//!
-//! A domain owns policy and accounting while physical queues remain owned by CPUs. The bounded
-//! bitmap is intentionally local to the task layer for Stage 2B and may later become a lock-free
-//! membership structure after a memory-ordering proof.
+//! Registered domains and runtime accounting. Lock the registry before domain state, and
+//! pairs by increasing ID. No scheduler hook runs under these locks.
 
-use alloc::{
-    collections::VecDeque,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
+pub use cpumask::CpuMask;
 use exspin::SpinNoIrq;
-use lazyinit::LazyInit;
+use nonmax::NonMaxU32;
 use semantic_types::semantic_type;
 
 use crate::mp::LogicalCpuId;
 
-use super::{JoinHandle, Task};
+use super::{FifoScheduler, JoinHandle, Scheduler, SchedulerError, TaskRef, runtime};
 
-/// The temporary maximum logical CPU count supported by Stage 2B.
-pub const MAX_CPU_NUM: usize = 256;
+/// Capacity of the membership mask, matching the 64-bit task-affinity representation.
+pub const MAX_CPU_NUM: usize = u64::BITS as usize;
 
-/// A monotonic scheduling-domain identifier.
+/// Kernel scheduling domain identifier.
 #[semantic_type(display, eq_repr, ord, hash)]
 pub struct DomainId(u64);
 
-/// An immutable domain scheduling policy.
+/// The scheduling policy for a [`SchedulingDomain`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DomainPolicy {
-    /// Runs tasks only at explicit scheduler safe points.
+    /// Enables cooperative scheduling only.
     Cooperative,
-    /// Runs tasks with a positive timer-driven slice.
+    /// Enables preemptive scheduling also, with a specified time slice length.
     Preemptive {
-        /// The requested wall-clock time slice.
+        /// The wall-clock time slice length.
         time_slice: Duration,
     },
 }
 
+/// Scheduling policy queries and timer conversion.
 impl DomainPolicy {
     /// Returns the policy's optional time slice.
     pub const fn time_slice(self) -> Option<Duration> {
@@ -50,26 +45,32 @@ impl DomainPolicy {
         }
     }
 
-    /// Converts a preemptive time slice to timer ticks by upward rounding.
-    pub fn slice_ticks(self, tick: Duration) -> Option<u64> {
+    /// Converts the length of preemptive time slice to timer ticks by upward rounding.
+    ///
+    /// A cooperative policy returns `None`. Both durations saturate at `u64::MAX` nanoseconds
+    /// before conversion. A preemptive slice lasts at least one tick. Values that do not fit in
+    /// the task time-slice representation also return `None`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tick` is zero for a preemptive policy.
+    pub const fn ticks_per_slice(self, tick: Duration) -> Option<NonMaxU32> {
         let time_slice = self.time_slice()?;
         assert!(!tick.is_zero(), "timer tick must be positive");
         let slice_nanos = u64::try_from(time_slice.as_nanos()).unwrap_or(u64::MAX);
         let tick_nanos = u64::try_from(tick.as_nanos()).unwrap_or(u64::MAX);
-        Some(slice_nanos.div_ceil(tick_nanos).max(1))
+        let ticks = slice_nanos.div_ceil(tick_nanos).max(1);
+        (ticks <= u64::from(u32::MAX - 1))
+            .then(const || NonMaxU32::new(ticks as u32).expect("time slice must be nonzero"))
     }
 }
 
-/// The explicit lifecycle of one scheduling domain.
+/// The lifecycle state of one scheduling domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DomainLifecycle {
-    /// Accepts new tasks and CPU membership changes.
+    /// The domain is active.
     Active,
-    /// Rejects new work while existing work drains.
-    Draining,
-    /// Awaiting final ownership removal.
-    Destroying,
-    /// Permanently unusable.
+    /// The domain is destroyed.
     Destroyed,
 }
 
@@ -78,89 +79,52 @@ pub enum DomainLifecycle {
 pub enum DomainError {
     /// The monotonic identifier space is exhausted.
     IdentifierExhausted,
-    /// The policy contains a zero time slice.
+    /// The policy contains a zero or unrepresentable time slice.
     InvalidPolicy,
-    /// The target CPU is outside the task-layer bound.
-    CpuOutOfRange,
     /// The target task or CPU ownership is invalid.
     InvalidTarget,
-    /// The operation is incompatible with the current lifecycle.
-    DomainDestroying,
+    /// The scheduler rejected admission or could not prepare a migration.
+    Scheduler(SchedulerError),
     /// The domain has reached its terminal lifecycle.
     DomainDestroyed,
-    /// Outstanding ownership prevents destruction.
+    /// Outstanding ownership or another migration prevents this operation.
     Busy,
 }
 
-/// A fixed 256-bit logical CPU membership set.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CpuSet([u64; MAX_CPU_NUM / 64]);
-
-impl CpuSet {
-    /// Creates an empty CPU set.
-    pub const fn empty() -> Self {
-        Self([0; MAX_CPU_NUM / 64])
-    }
-
-    /// Adds one logical CPU and rejects values outside the Stage 2B bound.
-    pub fn insert(&mut self, cpu: LogicalCpuId) -> Result<(), DomainError> {
-        let (word, bit) = Self::position(cpu)?;
-        self.0[word] |= 1u64 << bit;
-        Ok(())
-    }
-
-    /// Removes one logical CPU and rejects values outside the Stage 2B bound.
-    pub fn remove(&mut self, cpu: LogicalCpuId) -> Result<(), DomainError> {
-        let (word, bit) = Self::position(cpu)?;
-        self.0[word] &= !(1u64 << bit);
-        Ok(())
-    }
-
-    /// Returns whether one logical CPU is a member.
-    pub fn contains(&self, cpu: LogicalCpuId) -> bool {
-        Self::position(cpu)
-            .map(|(word, bit)| self.0[word] & (1u64 << bit) != 0)
-            .unwrap_or(false)
-    }
-
-    /// Returns a sorted bounded snapshot of all members.
-    pub fn snapshot(&self) -> Vec<LogicalCpuId> {
-        (0..MAX_CPU_NUM)
-            .map(LogicalCpuId::new)
-            .filter(|&cpu| self.contains(cpu))
-            .collect()
-    }
-
-    fn position(cpu: LogicalCpuId) -> Result<(usize, usize), DomainError> {
-        if cpu.into_repr() >= MAX_CPU_NUM {
-            return Err(DomainError::CpuOutOfRange);
-        }
-        Ok((cpu.into_repr() / 64, cpu.into_repr() % 64))
-    }
-}
-
-/// A reference-counted scheduling domain.
+/// A reference-counted pointer to a scheduling domain.
 pub type DomainRef = Arc<SchedulingDomain>;
 
-/// Weak domain registry used for diagnostics and identity lookup.
-static DOMAIN_REGISTRY: LazyInit<SpinNoIrq<Vec<Weak<SchedulingDomain>>>> = LazyInit::new();
+/// Strong domain registry that owns every registered scheduling domain.
+static DOMAIN_REGISTRY: SpinNoIrq<Vec<DomainRef>> = SpinNoIrq::new(Vec::new());
 
-/// Domain metadata, policy, ownership, and suspended runnable tasks.
-pub struct SchedulingDomain {
-    id: DomainId,
-    policy: DomainPolicy,
-    lifecycle: SpinNoIrq<DomainLifecycle>,
-    /// Serializes CPU membership and suspended runnable ownership transitions.
-    ownership: SpinNoIrq<()>,
-    cpus: SpinNoIrq<CpuSet>,
-    suspended: SpinNoIrq<VecDeque<Arc<Task>>>,
-    task_count: AtomicUsize,
-    in_flight: AtomicUsize,
-    placement_cursor: AtomicUsize,
+/// Mutable internal states of a scheduling domain.
+struct DomainState {
+    /// The lifecycle state.
+    lifecycle: DomainLifecycle,
+    /// The member CPU mask.
+    cpus: CpuMask<MAX_CPU_NUM>,
+    /// Number of live (from created until exited) tasks.
+    live_tasks: usize,
+    /// A CPU is migrating from or to this domain.
+    migrating: bool,
 }
 
+/// A collection of kernel tasks, and their shared CPUs and scheduler.
+pub struct SchedulingDomain {
+    /// Stable registry identity.
+    id: DomainId,
+    /// The scheduling policy.
+    policy: DomainPolicy,
+    /// The scheduler for this domain.
+    pub(super) scheduler: Box<dyn Scheduler>,
+    /// Mutable states of the domain.
+    state: SpinNoIrq<DomainState>,
+}
+
+/// The next domain identifier. IDs are not reused.
 static NEXT_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Scheduling domain queries, task admission, and CPU membership changes.
 impl SchedulingDomain {
     /// Returns the stable domain identifier.
     pub const fn id(&self) -> DomainId {
@@ -174,223 +138,186 @@ impl SchedulingDomain {
 
     /// Returns the current lifecycle state.
     pub fn lifecycle(&self) -> DomainLifecycle {
-        // Lock order is NoPreemptIrqSave -> ownership -> domain metadata locks in ascending
-        // DomainId.
-        // A future lock-free lifecycle structure may replace this lock after its
-        // memory-ordering proof.
-        let _guard = kernel_guard::NoPreempt::new();
-        *self.lifecycle.lock()
+        self.state.lock().lifecycle
     }
 
-    /// Returns a bounded CPU-membership snapshot in ascending order.
-    pub fn cpu_snapshot(&self) -> CpuSet {
-        // Lock order is NoPreemptIrqSave, then domain metadata locks in ascending DomainId.
-        // A future lock-free CPU-membership structure may replace this lock after its
-        // memory-ordering proof.
-        let _guard = kernel_guard::NoPreempt::new();
-        *self.cpus.lock()
+    /// Returns a snapshot of the current member CPU mask.
+    ///
+    /// CPUs in migration process may appear in the mask, while they may not able to execute tasks.
+    pub fn cpu_snapshot(&self) -> CpuMask<MAX_CPU_NUM> {
+        self.state.lock().cpus
     }
 
-    /// Returns the number of non-exited tasks accounted to this domain.
-    pub fn task_count(&self) -> usize {
-        self.task_count.load(Ordering::Acquire)
+    /// Returns the number of live tasks in this domain.
+    pub fn live_tasks(&self) -> usize {
+        self.state.lock().live_tasks
     }
 
-    /// Creates and publishes one task in this domain.
+    /// Creates a new task in this domain, with affinity set to all CPUs.
+    ///
+    /// See [`Self::spawn_with_affinity`] for more details.
     pub fn spawn(
         self: &DomainRef,
         body: impl FnOnce() + Send + 'static,
-    ) -> Result<Arc<Task>, DomainError> {
-        // Keep the in-flight operation visible while the lifecycle is checked. Destruction takes
-        // this same metadata lock before checking the counter, so it cannot pass this operation.
-        // Lock order is NoPreemptIrqSave, then domain metadata locks in ascending DomainId.
-        // A future lock-free lifecycle/accounting structure may replace these locks after its
-        // memory-ordering proof.
-        let _guard = kernel_guard::NoPreempt::new();
-        let _ownership = self.ownership.lock();
-        let lifecycle = self.lifecycle.lock();
-        match *lifecycle {
-            DomainLifecycle::Active => {}
-            DomainLifecycle::Destroyed => return Err(DomainError::DomainDestroyed),
-            DomainLifecycle::Draining | DomainLifecycle::Destroying => {
-                return Err(DomainError::DomainDestroying);
-            }
-        }
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        drop(lifecycle);
-        // The in-flight count now protects destruction. Release domain ownership and its
-        // IRQ-saving guard before queue publication can submit a remote reschedule IPI.
-        drop(_ownership);
-        let result = super::scheduler::spawn_in_domain(self, body);
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        result
+    ) -> Result<TaskRef, DomainError> {
+        self.spawn_with_affinity(u64::MAX, body)
     }
 
-    /// Creates one task and returns both its strong reference and join handle.
+    /// Creates a new task in this domain, with the specified affinity.
+    ///
+    /// The calling CPU must have initialized scheduling.
+    ///
+    /// It's still possible to create new tasks even if there are currently no CPUs in this domain.
+    pub fn spawn_with_affinity(
+        self: &DomainRef,
+        affinity: u64,
+        body: impl FnOnce() + Send + 'static,
+    ) -> Result<TaskRef, DomainError> {
+        let _guard = kernel_guard::NoPreempt::new();
+        if self.state.lock().lifecycle == DomainLifecycle::Destroyed {
+            return Err(DomainError::DomainDestroyed);
+        }
+        runtime::spawn_in_domain(self, affinity, body)
+    }
+
+    /// Creates a new task in this domain, and returns a join handle with it.
+    ///
+    /// See [`Self::spawn_with_affinity`] for more details.
     pub fn spawn_joinable(
         self: &DomainRef,
         body: impl FnOnce() + Send + 'static,
-    ) -> Result<(Arc<Task>, JoinHandle), DomainError> {
+    ) -> Result<(TaskRef, JoinHandle), DomainError> {
         let task = self.spawn(body)?;
         let handle = task.join_handle();
         Ok((task, handle))
     }
 
-    /// Adds one CPU to this domain.
-    pub fn add_cpu(&self, cpu: LogicalCpuId) -> Result<(), DomainError> {
-        // Lock order is NoPreemptIrqSave -> ownership -> domain metadata -> CPU membership.
-        // A future lock-free ownership and CPU-membership structure may replace these locks after
-        // its memory-ordering proof.
-        let _guard = kernel_guard::NoPreempt::new();
-        let _ownership = self.ownership.lock();
-        let lifecycle = self.lifecycle.lock();
-        if *lifecycle != DomainLifecycle::Active {
-            return Err(DomainError::DomainDestroying);
-        }
-        let result = self.cpus.lock().insert(cpu);
-        drop(lifecycle);
-        drop(_ownership);
-        if result.is_ok() && super::scheduler::initialized() {
-            super::scheduler::drain_suspended(self, cpu);
-        }
-        result
+    /// Increments the live task count.
+    pub(super) fn increment_live_task(&self) {
+        self.state.lock().live_tasks += 1;
     }
 
-    /// Adds one CPU without draining suspended tasks.
-    ///
-    /// Domain-switch transactions use this two-phase form so membership can be rolled back
-    /// before suspended ownership is published. The caller must invoke `drain_suspended` only
-    /// after every related queue and membership update has committed.
-    pub(super) fn add_cpu_deferred(&self, cpu: LogicalCpuId) -> Result<(), DomainError> {
-        // Lock order is NoPreemptIrqSave -> ownership -> domain metadata -> CPU membership.
-        // A future lock-free ownership and CPU-membership structure may replace these locks after
-        // its memory-ordering proof.
-        let _guard = exspin::NoPreemptIrqSave::new();
-        let _ownership = self.ownership.lock();
-        let lifecycle = self.lifecycle.lock();
-        if *lifecycle != DomainLifecycle::Active {
-            return Err(DomainError::DomainDestroying);
-        }
-        self.cpus.lock().insert(cpu)
+    /// Decrements the live task count.
+    pub(super) fn decrement_live_task(&self) {
+        let mut state = self.state.lock();
+        state.live_tasks = state
+            .live_tasks
+            .checked_sub(1)
+            .expect("domain task count underflow");
     }
 
-    /// Removes one CPU from this domain when it has no queued ownership.
-    pub fn remove_cpu(&self, cpu: LogicalCpuId) -> Result<(), DomainError> {
-        // Lock order is NoPreemptIrqSave -> ownership -> domain metadata -> CPU membership.
-        // A future lock-free ownership and CPU-membership structure may replace these locks after
-        // its memory-ordering proof.
-        let _guard = exspin::NoPreemptIrqSave::new();
-        let _ownership = self.ownership.lock();
-        let lifecycle = self.lifecycle.lock();
-        match *lifecycle {
-            DomainLifecycle::Active | DomainLifecycle::Draining => {}
-            DomainLifecycle::Destroying => return Err(DomainError::DomainDestroying),
-            DomainLifecycle::Destroyed => return Err(DomainError::DomainDestroyed),
+    /// Acquires the [`DomainState`] locks of two scheduling domains in the ID ascending order.
+    fn with_two_states_locked<T>(
+        &self,
+        target: &Self,
+        f: impl FnOnce(&mut DomainState, &mut DomainState) -> T,
+    ) -> T {
+        assert_ne!(self.id, target.id);
+        if self.id < target.id {
+            let mut source = self.state.lock();
+            f(&mut source, &mut target.state.lock())
+        } else {
+            let mut destination = target.state.lock();
+            f(&mut self.state.lock(), &mut destination)
         }
-        self.cpus.lock().remove(cpu)
     }
 
-    /// Selects the next active CPU using a round-robin cursor.
-    pub fn select_cpu(&self) -> Option<LogicalCpuId> {
-        let cpus = self.cpu_snapshot().snapshot();
-        if cpus.is_empty() {
-            return None;
-        }
-        let cursor = self.placement_cursor.fetch_add(1, Ordering::Relaxed);
-        cpus.get(cursor % cpus.len()).copied()
-    }
-
-    /// Begins explicit domain destruction after all ownership has drained.
-    pub fn destroy(&self) -> Result<(), DomainError> {
-        // Ownership serialization precedes lifecycle, suspended ownership, and CPU membership.
-        // This avoids ever nesting suspended -> cpus or cpus -> suspended locks. The order is
-        // NoPreemptIrqSave -> ownership -> domain metadata -> ownership snapshots. A future
-        // lock-free destruction protocol may replace these locks after its memory-ordering proof.
-        let _guard = kernel_guard::NoPreempt::new();
-        let _ownership = self.ownership.lock();
-        {
-            let mut lifecycle = self.lifecycle.lock();
-            match *lifecycle {
-                DomainLifecycle::Active => *lifecycle = DomainLifecycle::Draining,
-                DomainLifecycle::Draining => {}
-                DomainLifecycle::Destroying | DomainLifecycle::Destroyed => {
-                    return Err(DomainError::DomainDestroyed);
-                }
+    /// Prepares for migrating the current task and CPU from this domain to another one.
+    pub(super) fn reserve_transfer(
+        &self,
+        target: &Self,
+        cpu: LogicalCpuId,
+    ) -> Result<(), DomainError> {
+        self.with_two_states_locked(target, |src, dst| {
+            if dst.lifecycle == DomainLifecycle::Destroyed {
+                return Err(DomainError::DomainDestroyed);
             }
-        }
-
-        let has_tasks = self.task_count() != 0;
-        let has_in_flight = self.in_flight.load(Ordering::Acquire) != 0;
-        let has_suspended = !self.suspended.lock().is_empty();
-        let has_cpus = !self.cpus.lock().snapshot().is_empty();
-        if has_tasks || has_in_flight || has_suspended || has_cpus {
-            return Err(DomainError::Busy);
-        }
-
-        let mut lifecycle = self.lifecycle.lock();
-        if *lifecycle != DomainLifecycle::Draining {
-            return Err(DomainError::DomainDestroying);
-        }
-        *lifecycle = DomainLifecycle::Destroying;
-        *lifecycle = DomainLifecycle::Destroyed;
-        Ok(())
+            let cpu_index = cpu.into_repr();
+            if src.migrating || dst.migrating {
+                return Err(DomainError::Busy);
+            }
+            if cpu_index >= MAX_CPU_NUM || !src.cpus.get(cpu_index) || dst.cpus.get(cpu_index) {
+                return Err(DomainError::InvalidTarget);
+            }
+            src.migrating = true;
+            dst.migrating = true;
+            Ok(())
+        })
     }
 
-    pub(super) fn account_task(&self) {
-        self.task_count.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Publishes that one accounted task reached the Exited state.
-    pub(super) fn retire_task(&self) {
-        let previous = self.task_count.fetch_sub(1, Ordering::AcqRel);
-        assert_ne!(previous, 0, "domain task accounting underflow");
-    }
-    pub(super) fn suspend(&self, task: Arc<Task>) {
-        // Lock order is NoPreemptIrqSave -> ownership -> suspended runnable ownership. A future
-        // lock-free suspended structure may replace this lock after its memory-ordering proof.
-        let _guard = kernel_guard::NoPreempt::new();
-        let _ownership = self.ownership.lock();
-        self.suspended.lock().push_back(task);
-    }
-
-    /// Appends runnable ownership that cannot remain on a draining physical queue.
+    /// Migrates the current task and CPU from this domain to another one.
     ///
-    /// This operation is used only after all destination queues reserved their capacity. It keeps
-    /// FIFO order intact when a source domain has no remaining active CPU.
-    pub(super) fn suspend_fifo(&self, mut tasks: VecDeque<Arc<Task>>) {
-        // Lock order is NoPreemptIrqSave -> ownership -> suspended runnable ownership. Queue locks
-        // have already been released before this handoff. A future lock-free suspended structure
-        // may replace this lock after its memory-ordering proof.
-        let _guard = exspin::NoPreemptIrqSave::new();
-        let _ownership = self.ownership.lock();
-        self.suspended.lock().append(&mut tasks);
+    /// This method does not clear the "CPU migrating" flags of both domains.
+    pub(super) fn commit_transfer(&self, target: &Self, cpu: LogicalCpuId, replace: impl FnOnce()) {
+        self.with_two_states_locked(target, |src, dst| {
+            dst.live_tasks += 1;
+            let cpu_index = cpu.into_repr();
+            assert!(
+                cpu_index < MAX_CPU_NUM,
+                "reserved CPU outside affinity mask"
+            );
+            assert!(src.cpus.set(cpu_index, false));
+            assert!(!dst.cpus.set(cpu_index, true));
+            replace();
+            src.live_tasks -= 1;
+        });
     }
 
-    /// Removes suspended runnable tasks for publication after CPU membership returns.
-    pub(super) fn take_suspended(&self) -> VecDeque<Arc<Task>> {
-        // Lock order is NoPreemptIrqSave -> ownership -> suspended runnable ownership. A future
-        // lock-free suspended structure may replace this lock after its memory-ordering proof.
-        let _guard = kernel_guard::NoPreempt::new();
-        let _ownership = self.ownership.lock();
-        core::mem::take(&mut *self.suspended.lock())
-    }
-
-    /// Returns the number of suspended runnable tasks.
-    pub fn suspended_len(&self) -> usize {
-        // Lock order is NoPreemptIrqSave -> ownership -> suspended runnable ownership. A future
-        // lock-free suspended structure may replace this lock after its memory-ordering proof.
-        let _guard = kernel_guard::NoPreempt::new();
-        let _ownership = self.ownership.lock();
-        self.suspended.lock().len()
+    /// Clears the "CPU migrating" flags of both domains after migrating the current task and CPU
+    /// from this domain to another one successfully, or after a migration fails.
+    pub(super) fn release_transfer(&self, target: &Self) {
+        self.with_two_states_locked(target, |src, dst| {
+            src.migrating = false;
+            dst.migrating = false;
+        });
     }
 }
 
-/// Creates an empty scheduling domain with immutable policy.
+/// Creates a CPU-less domain with a shared FIFO scheduler.
 pub fn create_domain(policy: DomainPolicy) -> Result<DomainRef, DomainError> {
-    if let DomainPolicy::Preemptive { time_slice } = policy {
-        if time_slice.is_zero() {
-            return Err(DomainError::InvalidPolicy);
-        }
+    create_domain_with_scheduler(policy, FifoScheduler::new())
+}
+
+/// Creates a CPU-less domain with the specified scheduler.
+pub fn create_domain_with_scheduler(
+    policy: DomainPolicy,
+    scheduler: impl Scheduler + 'static,
+) -> Result<DomainRef, DomainError> {
+    create_domain_inner(policy, Box::new(scheduler), CpuMask::new(), 0)
+}
+
+/// Create the default single-CPU FIFO cooperative domain for the current CPU.
+pub(super) fn bootstrap(cpu: LogicalCpuId) -> DomainRef {
+    let mut cpus = CpuMask::new();
+    let cpu_index = cpu.into_repr();
+    assert!(
+        cpu_index < MAX_CPU_NUM,
+        "bootstrap CPU outside affinity mask"
+    );
+    assert!(!cpus.set(cpu_index, true));
+    create_domain_inner(
+        DomainPolicy::Cooperative,
+        Box::new(FifoScheduler::bootstrap(cpu)),
+        cpus,
+        1,
+    )
+    .expect("cannot register bootstrap domain")
+}
+
+/// Creates a scheduling domain from parts and registers it to the global registry.
+fn create_domain_inner(
+    policy: DomainPolicy,
+    scheduler: Box<dyn Scheduler>,
+    cpus: CpuMask<MAX_CPU_NUM>,
+    live_tasks: usize,
+) -> Result<DomainRef, DomainError> {
+    if policy.time_slice().is_some_and(|slice| slice.is_zero())
+        || (policy.time_slice().is_some()
+            && policy
+                .ticks_per_slice(crate::timer::PERIODIC_INTERVAL)
+                .is_none())
+    {
+        return Err(DomainError::InvalidPolicy);
     }
     let id = NEXT_DOMAIN_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
@@ -399,82 +326,157 @@ pub fn create_domain(policy: DomainPolicy) -> Result<DomainRef, DomainError> {
     let domain = Arc::new(SchedulingDomain {
         id,
         policy,
-        lifecycle: SpinNoIrq::new(DomainLifecycle::Active),
-        ownership: SpinNoIrq::new(()),
-        cpus: SpinNoIrq::new(CpuSet::empty()),
-        suspended: SpinNoIrq::new(VecDeque::new()),
-        task_count: AtomicUsize::new(0),
-        in_flight: AtomicUsize::new(0),
-        placement_cursor: AtomicUsize::new(0),
+        scheduler,
+        state: SpinNoIrq::new(DomainState {
+            lifecycle: DomainLifecycle::Active,
+            cpus,
+            live_tasks,
+            migrating: false,
+        }),
     });
-    if DOMAIN_REGISTRY.get().is_none() {
-        DOMAIN_REGISTRY.init_once(SpinNoIrq::new(Vec::new()));
-    }
-    DOMAIN_REGISTRY
-        .get()
-        .expect("domain registry initialized")
-        .lock()
-        .push(Arc::downgrade(&domain));
+    DOMAIN_REGISTRY.lock().push(Arc::clone(&domain));
     Ok(domain)
 }
 
-/// Looks up a domain without extending its lifetime through the registry.
+/// Looks up a domain and returns a strong reference.
 pub fn lookup_domain(id: DomainId) -> Option<DomainRef> {
-    let registry = DOMAIN_REGISTRY.get()?;
-    let mut entries = registry.lock();
-    let mut found = None;
-    entries.retain(|weak| {
-        let Some(domain) = weak.upgrade() else {
-            return false;
-        };
-        if domain.id() == id {
-            found = Some(domain);
-        }
-        true
-    });
-    found
+    DOMAIN_REGISTRY
+        .lock()
+        .iter()
+        .find(|domain| domain.id() == id)
+        .cloned()
 }
 
-/// Returns a weak domain reference for task ownership fields.
-pub(super) fn downgrade(domain: &DomainRef) -> Weak<SchedulingDomain> {
-    Arc::downgrade(domain)
+/// Destroys a domain.
+///
+/// A domain can be destroyed only if:
+/// - It has no strong references other than the one hold by the global registry.
+/// - It has no live tasks.
+/// - It has no CPUs.
+/// - No CPU is migrating from or to it.
+pub fn destroy_domain(id: DomainId) -> Result<(), DomainError> {
+    let mut registry = DOMAIN_REGISTRY.lock();
+    let index = registry
+        .iter()
+        .position(|domain| domain.id() == id)
+        .ok_or(DomainError::DomainDestroyed)?;
+    {
+        let domain = &registry[index];
+        let mut state = domain.state.lock();
+        if !state.cpus.is_empty()
+            || state.live_tasks != 0
+            || state.migrating
+            || Arc::strong_count(domain) != 1
+        {
+            return Err(DomainError::Busy);
+        }
+        state.lifecycle = DomainLifecycle::Destroyed;
+    }
+    let removed = registry.swap_remove(index);
+    // A custom scheduler destructor may itself use the registry.
+    drop(registry);
+    drop(removed);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CpuSet, DomainError, DomainLifecycle, DomainPolicy, MAX_CPU_NUM, create_domain};
+    //! Domain membership bounds, lifecycle, and preemption policy checks.
+
+    use alloc::sync::Arc;
+
     use crate::mp::LogicalCpuId;
+    use nonmax::NonMaxU32;
 
+    use super::{
+        CpuMask, DomainError, DomainLifecycle, DomainPolicy, MAX_CPU_NUM, create_domain,
+        destroy_domain,
+    };
+
+    /// Stores the final task-affinity CPU bit in the domain mask.
     #[test]
-    fn cpu_set_rejects_the_stage_2b_upper_bound() {
-        let mut cpus = CpuSet::empty();
-        assert_eq!(
-            cpus.insert(LogicalCpuId::new(MAX_CPU_NUM)),
-            Err(DomainError::CpuOutOfRange)
-        );
-        cpus.insert(LogicalCpuId::new(MAX_CPU_NUM - 1)).unwrap();
-        assert_eq!(
-            cpus.snapshot(),
-            alloc::vec![LogicalCpuId::new(MAX_CPU_NUM - 1)]
-        );
+    fn cpu_mask_covers_the_task_affinity_width() {
+        assert_eq!(MAX_CPU_NUM, u64::BITS as usize);
+        let mut cpus = CpuMask::<MAX_CPU_NUM>::new();
+        assert!(!cpus.set(MAX_CPU_NUM - 1, true));
+        assert!(cpus.get(MAX_CPU_NUM - 1));
+        assert_eq!(cpus.len(), 1);
     }
 
+    /// Conflicting moves cannot reserve either endpoint until the first move finishes.
     #[test]
-    fn busy_destroy_remains_draining() {
+    fn migration_reserves_both_domains() {
+        let cpu = LogicalCpuId::new(0);
+        let mut cpus = CpuMask::new();
+        assert!(!cpus.set(cpu.into_repr(), true));
+        let source = Arc::new(super::SchedulingDomain {
+            id: super::DomainId::new(1),
+            policy: DomainPolicy::Cooperative,
+            scheduler: alloc::boxed::Box::new(super::FifoScheduler::bootstrap(cpu)),
+            state: exspin::SpinNoIrq::new(super::DomainState {
+                lifecycle: DomainLifecycle::Active,
+                cpus,
+                live_tasks: 1,
+                migrating: false,
+            }),
+        });
+        let target = Arc::new(super::SchedulingDomain {
+            id: super::DomainId::new(2),
+            policy: DomainPolicy::Cooperative,
+            scheduler: alloc::boxed::Box::new(super::FifoScheduler::new()),
+            state: exspin::SpinNoIrq::new(super::DomainState {
+                lifecycle: DomainLifecycle::Active,
+                cpus: CpuMask::new(),
+                live_tasks: 0,
+                migrating: false,
+            }),
+        });
+        assert_eq!(
+            source.reserve_transfer(&target, LogicalCpuId::new(MAX_CPU_NUM)),
+            Err(DomainError::InvalidTarget)
+        );
+        source.reserve_transfer(&target, cpu).unwrap();
+        assert_eq!(
+            target.reserve_transfer(&source, cpu),
+            Err(DomainError::Busy)
+        );
+        source.release_transfer(&target);
+        source.reserve_transfer(&target, cpu).unwrap();
+        source.release_transfer(&target);
+    }
+
+    /// Requires the registry to be the sole strong owner before removal.
+    #[test]
+    fn destroy_waits_for_external_domain_references() {
         let domain = create_domain(DomainPolicy::Cooperative).unwrap();
-        domain.add_cpu(LogicalCpuId::new(0)).unwrap();
-        assert_eq!(domain.destroy(), Err(DomainError::Busy));
-        assert_eq!(domain.lifecycle(), DomainLifecycle::Draining);
+        let id = domain.id();
+        let extra = Arc::clone(&domain);
+        drop(domain);
+
+        assert_eq!(destroy_domain(id), Err(DomainError::Busy));
+        assert_eq!(extra.lifecycle(), DomainLifecycle::Active);
+        drop(extra);
+        assert_eq!(destroy_domain(id), Ok(()));
     }
 
+    /// Rounds a slice that spans one full tick and a fraction up to two ticks.
     #[test]
-    fn preemptive_slice_rounds_up_to_one_tick() {
+    fn preemptive_slice_rounds_up_to_next_tick() {
         let policy = DomainPolicy::Preemptive {
             time_slice: core::time::Duration::from_nanos(11),
         };
         assert_eq!(
-            policy.slice_ticks(core::time::Duration::from_nanos(10)),
-            Some(2)
+            policy.ticks_per_slice(core::time::Duration::from_nanos(10)),
+            Some(NonMaxU32::new(2).unwrap())
         );
+    }
+
+    /// Rejects a slice whose tick count cannot be represented by `NonMaxU32`.
+    #[test]
+    fn rejects_unrepresentable_preemptive_slice() {
+        let result = create_domain(DomainPolicy::Preemptive {
+            time_slice: core::time::Duration::from_secs(u64::MAX),
+        });
+        assert!(matches!(result, Err(DomainError::InvalidPolicy)));
     }
 }

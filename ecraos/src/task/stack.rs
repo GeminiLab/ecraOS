@@ -11,10 +11,9 @@ use core::{
 use expt::pte::MappingFlags;
 use memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange};
 
-use crate::{
-    mem::{allocs::vmalloc, vmm},
-    task::preempt,
-};
+use crate::mem::{allocs::vmalloc, vmm};
+
+use super::runtime::preempt_disable_depth;
 
 /// A preallocated ownership record for deferred stack release.
 ///
@@ -40,6 +39,7 @@ struct ReleaseQueue {
     head: AtomicPtr<StackRelease>,
 }
 
+/// Publication and reclamation of deferred releases.
 impl ReleaseQueue {
     /// Creates an empty pending ownership queue.
     ///
@@ -102,8 +102,8 @@ fn can_release(irq_enabled: bool, depth: usize) -> bool {
 ///
 /// The preemption guard pins the consumer and causes recursive safe-point calls to defer. A failed
 /// completion retains vmalloc quarantine while only the small release node is reclaimed.
-pub(super) fn reap_released_stacks() {
-    if !can_release(exarch::trap::local_enabled(), preempt::depth()) {
+pub(crate) fn reap_released_stacks() {
+    if !can_release(exarch::trap::local_enabled(), preempt_disable_depth()) {
         return;
     }
     let _guard = kernel_guard::NoPreempt::new();
@@ -142,6 +142,7 @@ pub struct KernelStack {
     release: Option<Box<StackRelease>>,
 }
 
+/// Allocation, adoption, and address queries for kernel stacks.
 impl KernelStack {
     /// Allocates a guarded kernel stack.
     ///
@@ -195,7 +196,7 @@ impl KernelStack {
 
     /// Returns the initial stack boundary.
     ///
-    /// The semantic virtual address is aligned for both supported Rust ABIs.
+    /// The address is aligned to [`KERNEL_STACK_ALIGNMENT`].
     pub const fn top(&self) -> VirtAddr {
         self.mapped_range.end
     }
@@ -208,6 +209,7 @@ impl KernelStack {
     }
 }
 
+/// Release of an owned stack reservation, immediately or via the deferred queue.
 impl Drop for KernelStack {
     /// Releases the owned vmalloc mapping and backing pages.
     ///
@@ -218,7 +220,7 @@ impl Drop for KernelStack {
             .release
             .take()
             .expect("stack release ownership already transferred");
-        if can_release(exarch::trap::local_enabled(), preempt::depth()) {
+        if can_release(exarch::trap::local_enabled(), preempt_disable_depth()) {
             let _guard = kernel_guard::NoPreempt::new();
             if let Err(error) = vmalloc::dealloc_range(node.token) {
                 log::error!(
@@ -232,11 +234,10 @@ impl Drop for KernelStack {
     }
 }
 
-/// Stack-release context tests.
-///
-/// A final TaskRef drop can occur under an IRQ-saving guard and must defer synchronous completion.
 #[cfg(test)]
 mod tests {
+    //! Stack release eligibility and concurrent ownership transfer.
+
     use alloc::{boxed::Box, vec::Vec};
     use core::{
         ptr,
@@ -245,8 +246,9 @@ mod tests {
     };
     use std::sync::Arc;
 
-    use super::{ReleaseQueue, StackRelease, can_release};
     use crate::mem::allocs::vmalloc;
+
+    use super::{ReleaseQueue, StackRelease, can_release};
 
     /// Allows reclamation only outside critical sections with interrupts enabled.
     ///

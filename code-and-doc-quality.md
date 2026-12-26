@@ -89,6 +89,20 @@ RUSTFLAGS="--cfg ecraos_doc" RUSTDOCFLAGS="-Zunstable-options --enable-index-pag
   - [x] panic
   - [x] percpu
   - [ ] task
+    - [x] domain
+    - [x] error
+    - [x] queues
+    - [ ] runtime
+      - [ ] preempt
+    - [ ] scheduler
+      - [ ] exclusive
+      - [ ] fifo
+      - [ ] per_cpu_fifo
+      - [ ] priority
+    - [ ] stack
+    - [ ] sync
+    - [x] task_def
+    - [ ] trace
   - [ ] test_guard
   - [ ] timer
   - [ ] trap

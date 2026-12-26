@@ -1,4 +1,4 @@
-//! Deterministic lost-wakeup and independent semaphore handoff regressions.
+//! Lost-wakeup and semaphore handoff regressions.
 //!
 //! These checks run in the BSP root task's cooperative domain. Explicit scheduling gaps force
 //! the failing interleavings without depending on timer delivery or elapsed delays.
@@ -94,10 +94,7 @@ fn semaphore_releases_preserve_each_waiter() {
 fn stale_timer_cannot_grant_a_permit() {
     let semaphore = Arc::new(task::Semaphore::new(0, 1));
     let acquire_semaphore = Arc::clone(&semaphore);
-    let domain = task::current_task()
-        .expect("missing root task")
-        .domain()
-        .expect("missing root domain");
+    let domain = task::current_domain().expect("missing root domain");
     let (waiter, mut acquirer) = domain
         .spawn_joinable(move || {
             task::sleep(Duration::from_millis(1)).expect("timer setup sleep failed");
@@ -108,7 +105,7 @@ fn stale_timer_cannot_grant_a_permit() {
         .expect("post-timer worker spawn failed");
     let deadline =
         ecraos::reexport::exarch::time::monotonic_time().saturating_add(Duration::from_millis(500));
-    while waiter.state() != task::TaskState::Blocked {
+    while waiter.status() != task::TaskStatus::Blocked {
         assert!(
             ecraos::reexport::exarch::time::monotonic_time() < deadline,
             "post-timer worker did not block"
@@ -116,12 +113,17 @@ fn stale_timer_cannot_grant_a_permit() {
         task::yield_now();
     }
     test::wake_from_stale_sleep_timer(waiter.clone());
+    assert_eq!(
+        waiter.status(),
+        task::TaskStatus::Blocked,
+        "stale timer changed a semaphore waiter's state"
+    );
     task::yield_now();
     assert!(
         !acquirer.is_finished(),
         "semaphore returned without a permit after a stale timer wake"
     );
-    assert_eq!(waiter.state(), task::TaskState::Blocked);
+    assert_eq!(waiter.status(), task::TaskStatus::Blocked);
     assert_eq!(semaphore.available(), 0);
     semaphore.release().expect("post-timer release failed");
     acquirer.join().expect("post-timer acquirer join failed");

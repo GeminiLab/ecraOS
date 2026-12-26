@@ -1,176 +1,80 @@
-//! Scheduling-domain kernel task runtime.
+//! Kernel tasks, scheduling domains, and blocking synchronization.
 //!
-//! Connects task ownership, synchronized FIFO scheduling, and cooperative blocking.
+//! # Running tasks
+//!
+//! After the kernel adopts each CPU's boot stack as its root task, use [`spawn`] to run a closure
+//! in that CPU's scheduling domain. The returned [`JoinHandle`] observes completion without
+//! keeping the task's stack alive. Dropping the handle does not stop the task.
+//!
+//! [`yield_now`] lets other runnable work proceed. [`sleep`] and [`sleep_until`] wait for a
+//! monotonic deadline. A timer makes the task eligible to run, so resumption may be later than the
+//! requested deadline. Use [`Mutex`], [`Condvar`], or [`Semaphore`] to wait for shared state.
+//! Operations that may block do so only for the calling task. Call them from an ordinary task
+//! with interrupts enabled and no preemption guard held. Other tasks can notify waiters or make
+//! resources available through the synchronization primitive.
+//!
+//! # Scheduling domains
+//!
+//! A [SchedulingDomain] owns one [Scheduler]. [create_domain] uses [FifoScheduler], which
+//! shares a FIFO among all member CPUs. Pass a policy from [scheduler] or your own implementation
+//! to [create_domain_with_scheduler]. [`DrainableDeque`](queues::DrainableDeque) provides storage
+//! for schedulers that need to close a queue and transfer its runnable tasks as a batch.
+//! Each CPU starts in its own cooperative domain. A preemptive domain can also switch at
+//! interrupt exit when a reschedule request is pending and the interrupted task is outside a
+//! preemption guard. Use [`switch_current_to`] to move the running task and its CPU together.
+//! [`SchedulingDomain::spawn`] can create work for another domain, including one without CPUs.
+//! A domain remains registered until [`destroy_domain`] confirms that the registry is its only
+//! strong owner and that no CPUs or live tasks remain.
+//!
+//! # Context handoff
+//!
+//! Each CPU holds its running [SchedTask] in a current slot. With interrupts disabled the
+//! runtime moves it to the outgoing slot, installs the selected task as current, then switches
+//! stacks. Only the incoming stack can return the outgoing task to its scheduler. If a wake
+//! arrived before the context was saved, the incoming stack publishes the task. Otherwise a
+//! blocked task retains its scheduling data until the winning waker publishes it.
+//! Task stacks are reclaimed after execution has left them and the last [`TaskRef`] is dropped.
 
-use alloc::sync::Arc;
-use memory_addr::VirtAddrRange;
+// TODO: Allow one task to suspend and resume another through a task control API separate from
+// synchronization waits.
 
-mod domain;
-pub(crate) mod preempt;
-mod queue;
-mod run_queue;
-mod scheduler;
+pub mod domain;
+pub mod error;
+pub mod queues;
+mod runtime;
+pub mod scheduler;
 mod stack;
-mod sync;
-mod timer_queue;
-mod trace;
-mod types;
-mod wait_queue;
+pub mod sync;
+mod task_def;
+pub mod trace;
 
 pub use domain::{
-    CpuSet, DomainError, DomainId, DomainLifecycle, DomainPolicy, DomainRef, SchedulingDomain,
-    create_domain, lookup_domain,
+    CpuMask, DomainError, DomainId, DomainLifecycle, DomainPolicy, DomainRef, SchedulingDomain,
+    create_domain, create_domain_with_scheduler, destroy_domain, lookup_domain,
 };
-pub use preempt::{RescheduleGuard, can_schedule_now, request_reschedule};
-pub use queue::{PhysicalQueue, QueueState, QueueStateError};
-pub use scheduler::TargetError;
+pub use error::TaskError;
 #[cfg(feature = "foundation-test")]
-pub(crate) use scheduler::wake_from_stale_sleep_timer;
+pub(crate) use runtime::wake_from_stale_sleep_timer;
+pub use runtime::{
+    RescheduleGuard, can_schedule_now, current_domain, current_task_id,
+    current_task_ref as current_task, domain_id_on, exit_and_yield_to,
+    init_current_cpu as init_scheduler_current_cpu, next_sleep_deadline, request_reschedule,
+    request_reschedule_on, run_idle, sleep, sleep_until, spawn, switch_current_to,
+    switch_current_to_with, timer_tick, wake_sleepers, yield_now, yield_to,
+};
+pub(crate) use runtime::{disable_preempt, enable_preempt, interrupt_exit};
+pub use scheduler::ScheduleError as TargetError;
+pub use scheduler::{
+    EnqueueReason, ExclusiveScheduler, FifoScheduler, PerCpuFifoScheduler, PriorityScheduler,
+    SchedTask, ScheduleDecision, ScheduleError, ScheduleRequest, Scheduler, SchedulerError,
+    SchedulerTaskData,
+};
+#[cfg(feature = "foundation-test")]
+pub(crate) use stack::reap_released_stacks as reap_exited_stacks;
 #[cfg(feature = "foundation-test")]
 pub(crate) use sync::yield_before_next_sync_wait;
-pub use sync::{Condvar, Mutex, MutexGuard, Semaphore, WaitQueue};
-pub use trace::{TraceEvent, TraceEventKind, TraceRing};
-pub use types::TaskStateError;
-pub use types::{
-    JoinHandle, Task, TaskExitStatus, TaskId, TaskRef, TaskState, WaitResult, WeakTaskRef,
+pub use sync::{Condvar, Mutex, MutexGuard, Semaphore};
+pub use task_def::{
+    JoinHandle, Task, TaskExitStatus, TaskId, TaskRef, TaskStatus, TimedWaitResult, WeakTaskRef,
 };
-
-/// Unified task and synchronization operation errors.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TaskError {
-    /// The caller is not an ordinary task.
-    NotTaskContext,
-    /// The caller is inside a critical section.
-    InCriticalSection,
-    /// The requested operation cannot block.
-    CannotBlock,
-    /// The task already occupies a wait queue.
-    AlreadyWaiting,
-    /// The operation would wait for the caller itself.
-    WouldDeadlock,
-    /// A one-shot join handle was already consumed.
-    AlreadyJoined,
-    /// A timed operation reached its deadline.
-    TimedOut,
-    /// Required scheduler storage could not be allocated.
-    AllocationFailed,
-    /// A target task or domain is invalid.
-    InvalidTarget,
-    /// Outstanding ownership prevents the operation.
-    Busy,
-    /// The domain is draining or destroying.
-    DomainDestroying,
-    /// The domain is permanently destroyed.
-    DomainDestroyed,
-}
-
-/// Initializes the scheduler for the current CPU.
-///
-/// This function should and should only be called once per CPU during its initialization. The
-/// current stack is adopted as a pinned root task.
-///
-/// Scheduling domains may be cooperative or timer-preemptive. Timer interrupts only force a
-/// switch for tasks in preemptive domains, while cooperative domains consume pending requests at
-/// explicit safe points.
-pub fn init_scheduler_current_cpu(current_stack: VirtAddrRange) {
-    scheduler::init_current_cpu(current_stack)
-}
-
-/// Spawns one detached kernel task.
-pub fn spawn(body: impl FnOnce() + Send + 'static) -> JoinHandle {
-    scheduler::spawn(body)
-}
-
-/// Switches the running task and current CPU to another scheduling domain.
-pub fn switch_current_to(domain: &DomainRef) -> Result<(), DomainError> {
-    scheduler::switch_current_to(domain)
-}
-
-/// Returns the current kernel task identity when called from an active scheduler.
-pub fn current_task_id() -> Option<TaskId> {
-    scheduler::current_task_id()
-}
-
-/// Returns the current ordinary task reference, if called from task context.
-pub fn current_task() -> Option<TaskRef> {
-    scheduler::current_task_ref()
-}
-
-/// Accounts one local timer tick before the interrupt-exit scheduling safe point.
-pub fn timer_tick() {
-    preempt::timer_tick();
-}
-
-/// Reaches the task scheduler safe point after any completed interrupt.
-///
-/// Timer wake publication precedes this call. Preemptive domains consume a pending request here
-/// only when `kernel_guard` reports that the interrupted task was outside a critical section.
-pub(crate) fn interrupt_exit() {
-    scheduler::interrupt_exit();
-}
-
-/// Cooperatively yields the current execution context.
-///
-/// No timer or interrupt-exit path invokes this function during Stage 2A.
-pub fn yield_now() {
-    scheduler::yield_now()
-}
-
-/// Reclaims pending stack releases from a foundation task-context safe point.
-///
-/// The stack owner checks enabled interrupts and zero preemption depth before draining its batch.
-#[cfg(feature = "foundation-test")]
-pub(crate) fn reap_exited_stacks() {
-    stack::reap_released_stacks();
-}
-
-/// Yields cooperatively to one locally runnable task.
-pub fn yield_to(target: Arc<Task>) -> Result<(), TargetError> {
-    scheduler::yield_to(target)
-}
-
-/// Exits the current task.
-fn exit_current(task: Arc<Task>) -> ! {
-    scheduler::exit_current(task)
-}
-
-/// Exits the current task and switches permanently to one locally runnable task.
-pub fn exit_and_yield_to(target: Arc<Task>) -> ! {
-    scheduler::exit_and_yield_to(target)
-}
-
-/// Sleeps the current task for a relative duration.
-///
-/// A zero duration yields immediately. Positive durations block cooperatively until the monotonic
-/// deadline is delivered by the kernel timer.
-pub fn sleep(duration: exarch::time::Duration) -> Result<(), TaskError> {
-    sleep_until(exarch::time::monotonic_time().saturating_add(duration))
-}
-
-/// Sleeps the current task until an absolute monotonic deadline.
-///
-/// A past deadline yields immediately and never enters the sleeper queue.
-pub fn sleep_until(deadline: exarch::time::TimeValue) -> Result<(), TaskError> {
-    scheduler::sleep_until(deadline)
-}
-
-/// Wakes timer-blocked tasks whose deadlines have arrived.
-///
-/// The timer interrupt calls this while local interrupt delivery is serialized on the current CPU.
-pub fn wake_sleepers(now: exarch::time::TimeValue) {
-    scheduler::wake_sleepers(now)
-}
-
-/// Returns the earliest timer-blocked task deadline.
-///
-/// The timer interrupt uses this to program a one-shot deadline.
-pub fn next_sleep_deadline() -> Option<exarch::time::TimeValue> {
-    scheduler::next_sleep_deadline()
-}
-
-/// Runs the current CPU's cooperative idle loop.
-///
-/// Secondary CPUs enter this after completing their existing startup initialization.
-pub fn run_idle() -> ! {
-    scheduler::enter_idle()
-}
+pub use trace::{TraceEvent, TraceEventKind, TraceRing};

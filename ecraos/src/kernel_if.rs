@@ -6,11 +6,11 @@ struct KernelImpl;
 #[crate_interface::impl_interface]
 impl kernel_guard::KernelGuardIf for KernelImpl {
     fn enable_preempt() {
-        crate::task::preempt::enable_preempt();
+        crate::task::enable_preempt();
     }
 
     fn disable_preempt() {
-        crate::task::preempt::disable_preempt();
+        crate::task::disable_preempt();
     }
 }
 

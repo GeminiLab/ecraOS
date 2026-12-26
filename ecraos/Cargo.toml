@@ -12,6 +12,7 @@ foundation-test = []
 
 [dependencies]
 bitmaps = { version = "3.2.1", default-features = false }
+cpumask = "0.1.0"
 crate_interface = { version = "0.3", features = ["weak_default"] }
 ecraldr_base.workspace = true
 exarch = { path = "../exarch" }
@@ -29,6 +30,7 @@ lazyinit.workspace = true
 log.workspace = true
 memory_addr.workspace = true
 memory_range_set = { path = "../utils/memory_range_set" }
+nonmax = { version = "0.5", default-features = false }
 semantic_types = { path = "../utils/semantic_types" }
 size_disp = { path = "../utils/size_disp" }
 target-triple = "1.0.1"

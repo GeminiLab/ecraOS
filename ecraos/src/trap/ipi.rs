@@ -751,7 +751,7 @@ fn drain_mailbox(mailbox: &Mailbox) {
     mailbox.drain(|reason, generation| match reason {
         IpiReason::Test => true,
         IpiReason::Reschedule => {
-            crate::task::preempt::request_reschedule();
+            crate::task::request_reschedule();
             true
         }
         IpiReason::TlbShootdown => TLB_HANDLER.get().is_some_and(|handler| handler(generation)),

@@ -10,7 +10,7 @@ module-specific or technical-topic rule sets.
 | --- | --- |
 | [AGENTS.md](../../AGENTS.md) | Project map, core agreements, and explicit skill triggers |
 | [ecra-code](../../.agents/skills/ecra-code/SKILL.md) | Implementation and review workflow, with a Rust style reference |
-| [ecra-docs](../../.agents/skills/ecra-docs/SKILL.md) | Documentation workflow, writing reference, and separate evaluation cases |
+| [ecra-docs](../../.agents/skills/ecra-docs/SKILL.md) | Documentation workflow, category references, and separate evaluation cases |
 | [ecra-verify](../../.agents/skills/ecra-verify/SKILL.md) | Test selection, checks, and evidence, with a build/test reference |
 
 Keep planning lightweight in the root instructions. Add a separate workflow only
@@ -57,9 +57,12 @@ introducing separate instructions for individual subsystems.
 
 Keep documentation guidance beside the skill that loads it:
 
-- ecra-docs/SKILL.md provides the workflow and directs writers to its reference.
-- [references/writing.md](../../.agents/skills/ecra-docs/references/writing.md)
-  holds the writing method, selected examples and project conventions.
+- ecra-docs/SKILL.md provides the workflow and directs writers to its references.
+- [references/understandability.md](../../.agents/skills/ecra-docs/references/understandability.md),
+  [references/correctness.md](../../.agents/skills/ecra-docs/references/correctness.md),
+  [references/brevity.md](../../.agents/skills/ecra-docs/references/brevity.md) and
+  [references/terminology.md](../../.agents/skills/ecra-docs/references/terminology.md)
+  hold the category guidance, examples and project conventions.
 - [evals/protocol.md](../../.agents/skills/ecra-docs/evals/protocol.md),
   [rubric.md](../../.agents/skills/ecra-docs/evals/rubric.md), cases and
   [results.md](../../.agents/skills/ecra-docs/evals/results.md) are for skill

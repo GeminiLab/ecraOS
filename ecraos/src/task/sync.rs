@@ -1,17 +1,22 @@
 //! FIFO synchronization primitives for kernel tasks.
 //!
-//! These primitives keep registration and wake publication separate from scheduler switching.
+//! Resource locks cover the admission check and waiter registration together. To wake a waiter,
+//! the release path removes its entry under the same lock, then makes the task runnable after
+//! unlocking. For a timed wait, whichever path removes the wait queue entry first wakes the
+//! task. The timer path releases the timer queue lock before accessing the wait queue.
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use exarch::time::{Duration, TimeValue};
 use exspin::SpinNoIrq;
 
-use super::{TaskError, TaskId, TaskRef, WaitResult};
 use crate::mp::LogicalCpuId;
+
+use super::{Task, TaskError, TaskRef, TimedWaitResult, runtime};
 
 /// One scheduling gap armed only by the deterministic foundation workload.
 #[cfg(feature = "foundation-test")]
@@ -29,53 +34,39 @@ pub(crate) fn yield_before_next_sync_wait() {
 pub(super) fn run_wait_registration_hook() {
     if YIELD_BEFORE_WAIT.read_current() {
         YIELD_BEFORE_WAIT.write_current(false);
-        super::scheduler::yield_now();
+        runtime::yield_now();
     }
 }
 
-/// A predicate-free FIFO task wait queue.
-pub struct WaitQueue {
-    /// Registered task references in FIFO order.
+/// A FIFO of blocked mutex or condition variable waiters.
+pub(super) struct WaitQueue {
+    /// Waiters in registration order. The path that removes an entry wakes the task.
     queue: SpinNoIrq<VecDeque<TaskRef>>,
 }
 
+/// Registration and wakeup for a FIFO wait queue.
 impl WaitQueue {
     /// Creates an empty wait queue.
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             queue: SpinNoIrq::new(VecDeque::new()),
         }
-    }
-
-    /// Registers one task at the FIFO tail.
-    pub fn enqueue(&self, task: TaskRef) -> Result<(), TaskError> {
-        // Lock order is NoPreemptIrqSave -> domain metadata -> Queue -> task lifecycle ->
-        // completion/wait queue. A future lock-free wait queue may replace this lock after its
-        // memory-ordering proof.
-        let _guard = exspin::NoPreemptIrqSave::new();
-        task.claim_waiting()?;
-        self.queue.lock().push_back(task);
-        Ok(())
     }
 
     /// Atomically registers and blocks the current task while holding the wait-queue lock.
     ///
     /// Scheduler code calls this helper with local interrupts disabled. The queue lock covers the
     /// lifecycle transition, so a concurrent wake cannot observe a published-but-running task.
-    pub(crate) fn prepare_block(
-        &self,
-        task: TaskRef,
-        cpu_id: LogicalCpuId,
-    ) -> Result<(), TaskError> {
+    fn prepare_block(&self, task: TaskRef, cpu_id: LogicalCpuId) -> Result<(), TaskError> {
         self.prepare_block_if(task, cpu_id, |_| true).map(|_| ())
     }
 
-    /// Rechecks a resource predicate and registers a blocked waiter under the same queue lock.
+    /// Rechecks a resource predicate and commits the current task's wait under the queue lock.
     ///
     /// Returns false without changing task state when `should_block` is false. The predicate must
     /// not block or reacquire this queue. Resource acquisition and release must use this queue
     /// lock too, so neither can pass between the predicate check and waiter publication.
-    pub(crate) fn prepare_block_if(
+    fn prepare_block_if(
         &self,
         task: TaskRef,
         cpu_id: LogicalCpuId,
@@ -85,142 +76,95 @@ impl WaitQueue {
         if !should_block(&queue) {
             return Ok(false);
         }
-        task.claim_waiting()?;
+        task.set_wait_state()?;
         if task.block(cpu_id).is_err() {
-            task.release_waiting();
+            task.clear_wait_state();
             return Err(TaskError::CannotBlock);
         }
         queue.push_back(task);
         Ok(true)
     }
 
-    /// Atomically registers a timed waiter and commits its `TimedWaiting` state.
-    pub(crate) fn prepare_timed_block(
-        &self,
+    /// Commits the current task's timed wait before publishing it to notifiers.
+    ///
+    /// Local interrupts must remain disabled until the caller releases its mutex and schedules
+    /// away. The timer retains a strong queue reference even after expiry starts on another CPU.
+    fn prepare_timed_block(
+        self: &Arc<Self>,
         task: TaskRef,
         cpu_id: LogicalCpuId,
-    ) -> Result<u64, TaskError> {
-        let _guard = exspin::NoPreemptIrqSave::new();
+        deadline: TimeValue,
+    ) -> Result<(), TaskError> {
         let mut queue = self.queue.lock();
-        task.claim_waiting()?;
-        let generation = match task.begin_timed_wait(cpu_id) {
+        task.set_wait_state()?;
+        let generation = match task.timed_wait(cpu_id) {
             Ok(generation) => generation,
             Err(_) => {
-                task.release_waiting();
+                task.clear_wait_state();
                 return Err(TaskError::CannotBlock);
             }
         };
-        task.set_wait_queue(self as *const Self as *const ());
+        if let Err(error) = runtime::register_timer(
+            Arc::clone(&task),
+            generation,
+            deadline,
+            Some(Arc::clone(self)),
+        ) {
+            task.cancel_timed_wait(generation, cpu_id);
+            task.clear_wait_state();
+            return Err(error);
+        }
         queue.push_back(task);
-        Ok(generation)
+        Ok(())
     }
 
-    /// Wakes and removes the oldest waiter without switching contexts.
+    /// Removes and wakes the oldest waiter, if any.
     ///
-    /// Queue and timer bookkeeping finish before remote scheduler notification.
-    pub fn wake_one(&self) -> Option<TaskRef> {
-        let _guard = exspin::NoPreemptIrqSave::new();
-        loop {
-            let task = self.take_one()?;
-            if !matches!(
-                task.state(),
-                super::TaskState::Blocked | super::TaskState::TimedWaiting
-            ) {
-                task.release_waiting();
-                continue;
-            }
-            let timed = matches!(task.state(), super::TaskState::TimedWaiting);
-            let timer_cpu = task.timer_cpu();
-            let generation = task.sleep_generation();
-            task.release_waiting();
-            task.take_wait_queue();
-            if timed {
-                if let Some(cpu_id) = timer_cpu {
-                    super::scheduler::cancel_timed_wait(&task, generation, cpu_id);
-                }
-            }
-            drop(_guard);
-            super::scheduler::wake_waiter(task.clone());
-            return Some(task);
+    /// The wait queue lock is released before cancelling a timer or publishing runnable work.
+    fn wake_one(&self) {
+        let task = self.queue.lock().pop_front();
+        if let Some(task) = task {
+            Self::notify(task);
         }
     }
 
-    /// Wakes and removes every waiter in FIFO order without switching contexts.
+    /// Removes all current waiters, then wakes them in FIFO order outside the queue lock.
+    fn wake_all(&self) {
+        let tasks: Vec<_> = self.queue.lock().drain(..).collect();
+        for task in tasks {
+            Self::notify(task);
+        }
+    }
+
+    /// Finishes a notification after removing the waiter from its queue.
     ///
-    /// Selected ownership is retained while IRQ-saving bookkeeping ends before queue publication.
-    pub fn wake_all(&self) -> alloc::vec::Vec<TaskRef> {
-        let _guard = exspin::NoPreemptIrqSave::new();
-        let tasks = self.queue.lock().drain(..).collect::<alloc::vec::Vec<_>>();
-        let mut selected = alloc::vec::Vec::with_capacity(tasks.len());
-        for task in &tasks {
-            task.release_waiting();
-            if matches!(
-                task.state(),
-                super::TaskState::Blocked | super::TaskState::TimedWaiting
-            ) {
-                let timed = matches!(task.state(), super::TaskState::TimedWaiting);
-                let timer_cpu = task.timer_cpu();
-                let generation = task.sleep_generation();
-                task.take_wait_queue();
-                if timed {
-                    if let Some(cpu_id) = timer_cpu {
-                        super::scheduler::cancel_timed_wait(task, generation, cpu_id);
-                    }
-                }
-                selected.push(task.clone());
-            }
+    /// Timeout processing cannot wake this waiter once the notifier has removed the entry.
+    fn notify(task: TaskRef) {
+        if let Some(cpu_id) = task.timer_cpu() {
+            runtime::cancel_timer(&task, task.sleep_generation(), cpu_id);
         }
-        drop(_guard);
-        for task in selected {
-            super::scheduler::wake_waiter(task);
-        }
-        tasks
+        runtime::wake_waiter(task);
     }
 
-    /// Removes the oldest waiter without changing its lifecycle state.
-    pub(crate) fn take_one(&self) -> Option<TaskRef> {
-        Self::take_one_locked(&mut self.queue.lock())
-    }
-
-    /// Removes the oldest blocked waiter while the caller retains the queue lock.
+    /// Removes the entry for a timed wait and records a timeout if the entry is still present.
     ///
-    /// Resource release may update ownership before dropping this lock and publishing the wake.
-    fn take_one_locked(queue: &mut VecDeque<TaskRef>) -> Option<TaskRef> {
-        loop {
-            let task = queue.pop_front()?;
-            if matches!(
-                task.state(),
-                super::TaskState::Blocked | super::TaskState::TimedWaiting
-            ) {
-                return Some(task);
-            }
-            task.release_waiting();
+    /// A later generation stays queued. Only a winning timeout after stack handoff takes the
+    /// parked token. An earlier timeout leaves publication to the incoming stack.
+    pub(super) fn expire(&self, task: &Task, generation: u64) -> Option<super::SchedulerTaskData> {
+        {
+            let mut queue = self.queue.lock();
+            let index = queue.iter().position(|entry| {
+                entry.id() == task.id() && entry.sleep_generation() == generation
+            })?;
+            queue.remove(index);
         }
-    }
-
-    /// Removes one exact waiter during timeout processing.
-    pub(crate) fn remove_task(&self, task_id: TaskId) -> Option<TaskRef> {
-        let _guard = exspin::NoPreemptIrqSave::new();
-        let mut queue = self.queue.lock();
-        let index = queue.iter().position(|task| task.id() == task_id)?;
-        queue.remove(index)
+        task.wake_from_timed_wait_on_timedout(generation)
     }
 
     /// Returns the number of registered waiters.
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         let _guard = kernel_guard::NoPreempt::new();
         self.queue.lock().len()
-    }
-
-    /// Returns whether no task is registered.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-impl Default for WaitQueue {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -239,6 +183,7 @@ pub struct Mutex<T> {
     reserved: AtomicUsize,
 }
 
+/// Acquisition and FIFO handoff for a mutex.
 impl<T> Mutex<T> {
     /// Creates an unlocked mutex containing `value`.
     pub const fn new(value: T) -> Self {
@@ -251,8 +196,11 @@ impl<T> Mutex<T> {
     }
 
     /// Attempts to acquire the mutex without blocking.
+    ///
+    /// Returns [`TaskError::WouldDeadlock`] if the caller already owns it, or
+    /// [`TaskError::CannotBlock`] if the value is held or reserved for another waiter.
     pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, TaskError> {
-        let caller = super::scheduler::current_task_id().map_or(0, |id| id.into_repr() as usize);
+        let caller = runtime::current_task_id().map_or(0, |id| id.into_repr() as usize);
         let queue = self.waiters.queue.lock();
         if self.owner.load(Ordering::Acquire) == caller && caller != 0 {
             return Err(TaskError::WouldDeadlock);
@@ -275,15 +223,17 @@ impl<T> Mutex<T> {
     }
 
     /// Acquires the mutex, blocking in FIFO order while another task owns it.
+    ///
+    /// Returns [`TaskError::WouldDeadlock`] if the calling task already owns the mutex.
     pub fn lock(&self) -> Result<MutexGuard<'_, T>, TaskError> {
-        let caller = super::scheduler::current_task_id()
+        let caller = runtime::current_task_id()
             .ok_or(TaskError::NotTaskContext)?
             .into_repr() as usize;
         loop {
             match self.try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(TaskError::CannotBlock) => {
-                    super::scheduler::block_current_if(|task, cpu_id| {
+                    runtime::block_current_if(|task, cpu_id| {
                         self.waiters.prepare_block_if(task, cpu_id, |queue| {
                             self.admission_blocked(caller, queue)
                         })
@@ -315,20 +265,17 @@ impl<T> Mutex<T> {
             let mut queue = self.waiters.queue.lock();
             *self.value.lock() = Some(value);
             self.owner.store(0, Ordering::Release);
-            let waiter = WaitQueue::take_one_locked(&mut queue);
+            let waiter = queue.pop_front();
             self.reserved.store(
                 waiter
                     .as_ref()
                     .map_or(0, |task| task.id().into_repr() as usize),
                 Ordering::Release,
             );
-            if let Some(task) = &waiter {
-                task.release_waiting();
-            }
             waiter
         };
         if let Some(task) = waiter {
-            super::scheduler::wake_waiter(task);
+            runtime::wake_waiter(task);
         }
     }
 }
@@ -341,21 +288,28 @@ pub struct MutexGuard<'a, T> {
     value: Option<T>,
 }
 
+/// Shared access to the value held by the guard.
 impl<T> Deref for MutexGuard<'_, T> {
+    /// Value protected by the mutex.
     type Target = T;
 
+    /// Borrows the protected value.
     fn deref(&self) -> &Self::Target {
         self.value.as_ref().expect("mutex guard value missing")
     }
 }
 
+/// Exclusive access to the value held by the guard.
 impl<T> DerefMut for MutexGuard<'_, T> {
+    /// Borrows the protected value mutably.
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.value.as_mut().expect("mutex guard value missing")
     }
 }
 
+/// Returns the value and passes ownership to the next waiter, if any.
 impl<T> Drop for MutexGuard<'_, T> {
+    /// Releases the mutex.
     fn drop(&mut self) {
         if let Some(value) = self.value.take() {
             self.mutex.unlock(value);
@@ -363,103 +317,101 @@ impl<T> Drop for MutexGuard<'_, T> {
     }
 }
 
-/// A condition variable associated with one mutex.
+/// A condition variable for waiting on a predicate protected by a mutex.
+///
+/// Check the predicate with the mutex held and recheck it after every successful wait.
+/// Notifications apply only to waiters already registered and do not transfer mutex ownership.
 pub struct Condvar {
-    /// FIFO waiters registered before the associated mutex is released.
-    waiters: WaitQueue,
+    /// Shared with any outstanding timer callback. Created on the first wait.
+    waiters: SpinNoIrq<Option<Arc<WaitQueue>>>,
 }
 
+/// Waiting and notification on a condition variable.
 impl Condvar {
-    /// Creates an empty condition variable.
+    /// Creates an empty condition variable without allocating a wait queue.
     pub const fn new() -> Self {
         Self {
-            waiters: WaitQueue::new(),
+            waiters: SpinNoIrq::new(None),
         }
     }
 
     /// Releases the supplied mutex, blocks, and reacquires it after a notification.
+    ///
+    /// On error, the supplied guard is dropped and no guard is returned.
     pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> Result<MutexGuard<'a, T>, TaskError> {
-        let mutex = guard.mutex;
-        let task = super::scheduler::current_task_ref().ok_or(TaskError::NotTaskContext)?;
-        let cpu_id = super::scheduler::current_cpu_id();
-        let irq_enabled = exarch::trap::local_enabled();
-        exarch::trap::disable_local();
-        if let Err(error) = self.waiters.prepare_block(task, cpu_id) {
-            if irq_enabled {
-                exarch::trap::enable_local();
-            }
-            return Err(error);
-        }
-        drop(guard);
-        let result = super::scheduler::block_current_registered();
-        if irq_enabled {
-            exarch::trap::enable_local();
-        }
-        result?;
-        mutex.lock()
+        self.wait_inner(guard, None).map(|(guard, _)| guard)
     }
 
-    /// Waits until notification or the relative deadline, then reacquires the mutex.
+    /// Releases the mutex while waiting for a notification with a deadline.
+    ///
+    /// Reacquires the mutex before returning the [`TimedWaitResult`]. Reacquisition can finish
+    /// after the deadline. On error, the supplied guard is dropped and no guard is returned.
     pub fn wait_timeout<'a, T>(
         &self,
         guard: MutexGuard<'a, T>,
-        timeout: core::time::Duration,
-    ) -> Result<(MutexGuard<'a, T>, WaitResult), TaskError> {
-        let mutex = guard.mutex;
-        let task = super::scheduler::current_task_ref().ok_or(TaskError::NotTaskContext)?;
-        let cpu_id = super::scheduler::current_cpu_id();
+        timeout: Duration,
+    ) -> Result<(MutexGuard<'a, T>, TimedWaitResult), TaskError> {
         let deadline = exarch::time::monotonic_time().saturating_add(timeout);
-        let irq_enabled = exarch::trap::local_enabled();
+        self.wait_inner(guard, Some(deadline))
+    }
+
+    /// Registers before releasing the mutex, then waits with no queue lock held.
+    fn wait_inner<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        deadline: Option<TimeValue>,
+    ) -> Result<(MutexGuard<'a, T>, TimedWaitResult), TaskError> {
+        if !runtime::can_schedule_now() {
+            return Err(TaskError::InCriticalSection);
+        }
+        let task = runtime::current_task_ref().ok_or(TaskError::NotTaskContext)?;
+        let mutex = guard.mutex;
+        let waiters = Arc::clone(
+            self.waiters
+                .lock()
+                .get_or_insert_with(|| Arc::new(WaitQueue::new())),
+        );
         exarch::trap::disable_local();
-        let generation = match self.waiters.prepare_timed_block(task.clone(), cpu_id) {
-            Ok(generation) => generation,
-            Err(error) => {
-                if irq_enabled {
-                    exarch::trap::enable_local();
-                }
-                return Err(error);
-            }
+        let cpu_id = crate::mp::current_cpu_id();
+        let registered = match deadline {
+            Some(deadline) => waiters.prepare_timed_block(Arc::clone(&task), cpu_id, deadline),
+            None => waiters.prepare_block(Arc::clone(&task), cpu_id),
         };
-        drop(guard);
-        if let Err(error) =
-            super::scheduler::register_timed_wait(task.clone(), generation, deadline, cpu_id)
-        {
-            self.waiters.remove_task(task.id());
-            task.cancel_timed_wait(generation, cpu_id);
-            task.release_waiting();
-            if irq_enabled {
-                exarch::trap::enable_local();
-            }
-            return Err(error);
+        if registered.is_ok() {
+            drop(guard);
+            runtime::block_current_registered();
         }
-        if let Err(error) = super::scheduler::block_current_registered() {
-            self.waiters.remove_task(task.id());
-            super::scheduler::cancel_timed_wait(&task, generation, cpu_id);
-            task.release_waiting();
-            if irq_enabled {
-                exarch::trap::enable_local();
-            }
-            return Err(error);
-        }
-        if irq_enabled {
-            exarch::trap::enable_local();
-        }
-        let result = task.take_wait_result().unwrap_or(WaitResult::Woken);
+        exarch::trap::enable_local();
+        registered?;
+        let result = if deadline.is_some() {
+            task.take_wait_result()
+                .expect("resumed timed wait without a result")
+        } else {
+            TimedWaitResult::Notified
+        };
         Ok((mutex.lock()?, result))
     }
 
-    /// Wakes one FIFO waiter without transferring mutex ownership.
+    /// Notifies the oldest blocked waiter without transferring mutex ownership.
     pub fn notify_one(&self) {
-        self.waiters.wake_one();
+        let waiters = self.waiters.lock().clone();
+        if let Some(waiters) = waiters {
+            waiters.wake_one();
+        }
     }
 
-    /// Wakes all FIFO waiters without transferring mutex ownership.
+    /// Notifies all registered waiters without transferring mutex ownership.
     pub fn notify_all(&self) {
-        self.waiters.wake_all();
+        let waiters = self.waiters.lock().clone();
+        if let Some(waiters) = waiters {
+            waiters.wake_all();
+        }
     }
 }
 
+/// Default construction of a condition variable.
 impl Default for Condvar {
+    /// Creates a condition variable with no waiters.
     fn default() -> Self {
         Self::new()
     }
@@ -492,8 +444,13 @@ struct SemaphoreWaiter {
     granted: AtomicBool,
 }
 
+/// Permit accounting and FIFO handoff for a semaphore.
 impl Semaphore {
     /// Creates a semaphore with `initial` permits and a fixed `max`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `initial` exceeds `max`.
     pub const fn new(initial: usize, max: usize) -> Self {
         assert!(initial <= max);
         Self {
@@ -508,26 +465,28 @@ impl Semaphore {
     /// A blocked acquisition consumes only its own release-side grant. An unrelated wake rechecks
     /// that grant and blocks again without losing its FIFO position.
     pub fn acquire(&self) -> Result<(), TaskError> {
-        super::scheduler::current_task_id().ok_or(TaskError::NotTaskContext)?;
+        runtime::current_task_id().ok_or(TaskError::NotTaskContext)?;
         let mut waiter = None;
         loop {
             if self.try_acquire_permit(waiter.as_deref()) {
                 return Ok(());
             }
-            super::scheduler::block_current_if(|task, cpu_id| {
+            runtime::block_current_if(|task, cpu_id| {
                 self.prepare_acquire(&mut waiter, task, cpu_id)
             })?;
         }
     }
 
     /// Releases one permit and rejects over-release.
+    ///
+    /// A queued waiter receives the permit directly. With no waiter, returns
+    /// [`TaskError::InvalidTarget`] if the available permit count is already at its maximum.
     pub fn release(&self) -> Result<(), TaskError> {
         let waiter = {
             let mut queue = self.waiters.lock();
             let waiter = queue.pop_front();
             if let Some(waiter) = &waiter {
                 waiter.granted.store(true, Ordering::Release);
-                waiter.task.release_waiting();
             } else {
                 let current = self.permits.load(Ordering::Acquire);
                 if current >= self.max {
@@ -538,12 +497,12 @@ impl Semaphore {
             waiter
         };
         if let Some(waiter) = waiter {
-            super::scheduler::wake_waiter(Arc::clone(&waiter.task));
+            runtime::wake_waiter(Arc::clone(&waiter.task));
         }
         Ok(())
     }
 
-    /// Returns the number of available permits.
+    /// Returns the number of available permits, excluding grants already assigned to waiters.
     pub fn available(&self) -> usize {
         self.permits.load(Ordering::Acquire)
     }
@@ -564,8 +523,8 @@ impl Semaphore {
 
     /// Rechecks admission and commits or renews this acquisition's wait under the resource lock.
     ///
-    /// A waiter resumed without a grant still owns its existing queue entry and registration. It
-    /// may commit `Running -> Blocked` again without duplicating either entry or queue position.
+    /// A waiter resumed without a grant can block again using its existing wait queue entry,
+    /// keeping its position in the queue.
     fn prepare_acquire(
         &self,
         waiter: &mut Option<Arc<SemaphoreWaiter>>,
@@ -587,7 +546,7 @@ impl Semaphore {
             })
         });
         let position = queue.iter().position(|entry| Arc::ptr_eq(entry, waiter));
-        match waiter.task.claim_waiting() {
+        match waiter.task.set_wait_state() {
             Ok(()) => {}
             Err(TaskError::AlreadyWaiting) if position.is_some() => {}
             Err(error) => return Err(error),
@@ -596,7 +555,7 @@ impl Semaphore {
             if let Some(position) = position {
                 queue.remove(position);
             }
-            waiter.task.release_waiting();
+            waiter.task.clear_wait_state();
             return Err(TaskError::CannotBlock);
         }
         if position.is_none() {
@@ -608,9 +567,11 @@ impl Semaphore {
 
 #[cfg(test)]
 mod tests {
-    use super::Semaphore;
-    use crate::task::TaskError;
+    //! Semaphore permit accounting without a scheduler.
 
+    use super::{Semaphore, TaskError};
+
+    /// Rejects a release at the configured limit without changing the count.
     #[test]
     fn semaphore_release_never_exceeds_its_bound() {
         let semaphore = Semaphore::new(0, 1);

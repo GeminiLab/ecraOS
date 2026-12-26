@@ -1,7 +1,6 @@
 //! Bounded scheduler trace records.
 //!
-//! The ring is allocation-free and intended for debug or test builds. Writers overwrite the
-//! oldest record after capacity is reached and account every overwrite.
+//! The scheduler records events without allocating. A full ring overwrites its oldest record.
 
 use super::{DomainId, TaskId};
 
@@ -23,7 +22,7 @@ pub enum TraceEventKind {
 /// One compact scheduler trace record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TraceEvent {
-    /// Monotonic per-CPU sequence number.
+    /// Per-ring sequence number, wrapping after `u64::MAX`.
     pub sequence: u64,
     /// Event category.
     pub kind: TraceEventKind,
@@ -35,12 +34,17 @@ pub struct TraceEvent {
 
 /// A fixed-capacity overwrite ring for scheduler trace records.
 pub struct TraceRing<const CAPACITY: usize> {
+    /// Event slots, with vacant entries until the ring first fills.
     entries: [Option<TraceEvent>; CAPACITY],
+    /// Slot used by the next write.
     next: usize,
+    /// Sequence number of the next event.
     sequence: u64,
+    /// Saturating count of overwritten records.
     dropped: u64,
 }
 
+/// Construction, recording, and snapshots for a trace ring.
 impl<const CAPACITY: usize> TraceRing<CAPACITY> {
     /// Creates an empty trace ring.
     pub const fn new() -> Self {
@@ -53,6 +57,10 @@ impl<const CAPACITY: usize> TraceRing<CAPACITY> {
     }
 
     /// Appends one event and returns its assigned sequence number.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the ring has zero capacity.
     pub fn push(&mut self, kind: TraceEventKind, task_id: TaskId, domain_id: DomainId) -> u64 {
         assert!(CAPACITY != 0, "trace ring capacity must be positive");
         let sequence = self.sequence;
@@ -76,6 +84,9 @@ impl<const CAPACITY: usize> TraceRing<CAPACITY> {
     }
 
     /// Returns a chronological snapshot without allocating.
+    ///
+    /// Copies at most `OUT` events starting with the oldest retained record. The second result
+    /// counts those events and unused output slots remain `None`.
     pub fn snapshot<const OUT: usize>(&self) -> ([Option<TraceEvent>; OUT], usize) {
         let mut output = [None; OUT];
         let mut count = 0;
@@ -97,7 +108,9 @@ impl<const CAPACITY: usize> TraceRing<CAPACITY> {
     }
 }
 
+/// Default construction of an empty trace ring.
 impl<const CAPACITY: usize> Default for TraceRing<CAPACITY> {
+    /// Creates an empty ring with the requested capacity.
     fn default() -> Self {
         Self::new()
     }
@@ -105,8 +118,11 @@ impl<const CAPACITY: usize> Default for TraceRing<CAPACITY> {
 
 #[cfg(test)]
 mod tests {
+    //! Trace ring overwrite and snapshot ordering.
+
     use super::{DomainId, TaskId, TraceEventKind, TraceRing};
 
+    /// Retains the newest records while reporting them in chronological order.
     #[test]
     fn overwrite_and_snapshot_are_chronological() {
         let mut ring = TraceRing::<2>::new();

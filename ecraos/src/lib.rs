@@ -6,6 +6,13 @@
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), no_main)]
+#![feature(const_bool)]
+#![feature(const_closures)]
+#![feature(const_cmp)]
+#![feature(const_convert)]
+#![feature(const_result_trait_fn)]
+#![feature(const_trait_impl)]
+#![feature(const_try)]
 #![feature(extern_item_impls)]
 #![feature(doc_cfg)]
 #![deny(unfulfilled_lint_expectations)]

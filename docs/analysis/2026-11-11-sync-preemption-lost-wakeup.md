@@ -182,8 +182,8 @@ Rust 所有权、IRQ 安全锁、任务状态机和调度器接口。
 
 - [同步原语与等待记录](../../ecraos/src/task/sync.rs)：
   `WaitQueue::prepare_block_if()`、`Mutex`、`Semaphore`、`SemaphoreWaiter`。
-- [调度器](../../ecraos/src/task/scheduler.rs)：`block_current_if()` 和唤醒发布。
-- [任务生命周期](../../ecraos/src/task/types.rs)：阻塞、唤醒与当前栈交接。
+- [调度运行时](../../ecraos/src/task/runtime.rs)：`block_current_if()` 和唤醒发布。
+- [任务生命周期](../../ecraos/src/task/task_def.rs)：阻塞、唤醒与当前栈交接。
 
 `block_current_if()` 禁止在抢占保护临界区内提交阻塞，在本地 IRQ 关闭时调用
 原语提供的登记操作。该操作必须在返回前释放资源锁。条件已改变时返回 false，
@@ -195,8 +195,9 @@ Rust 所有权、IRQ 安全锁、任务状态机和调度器接口。
 
 ## 7. 回归测试与验证结果
 
-[同步 smoke 回归](../../smoke-apps/sync-preemption/src/regressions.rs)在 BSP 的
-cooperative domain 中执行，完成后再进入原来的 preemptive smoke：
+历史版本的同步回归在 sync-preemption 的 BSP cooperative domain 中执行，完成后再进入
+原来的 preemptive smoke。当前 smoke 结构将这些确定性交错移到独立的
+[同步回归 smoke](../../smoke-apps/sync-regressions/src/regressions.rs)：
 
 | 回归函数 | 强制覆盖的条件 | 修复前结果 |
 | --- | --- | --- |
@@ -210,8 +211,8 @@ cooperative domain 中执行，完成后再进入原来的 preemptive smoke：
 
 调度插入点与定时器回放入口仅在 `foundation-test` 下编译，见
 [测试接口](../../ecraos/src/foundation_test.rs)。
-[同步 smoke 的依赖配置](../../smoke-apps/sync-preemption/Cargo.toml)启用了该特性，
-因此既有 CI 命令会自动运行新回归。测试通过指定交错和任务状态断言判断结果，
+同步回归 smoke 的依赖配置（[Cargo.toml](../../smoke-apps/sync-regressions/Cargo.toml)）启用了该特性，
+可通过独立的 QEMU 命令运行。测试通过指定交错和任务状态断言判断结果，
 不依赖偶然命中的抢占窗口。
 
 2026-11-11 对最终实现执行的检查结果如下：

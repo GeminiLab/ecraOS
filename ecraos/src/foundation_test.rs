@@ -34,9 +34,8 @@ pub fn yield_before_next_sync_wait() {
 
 /// Replays a previous sleep-timer callback after a task registers an untimed wait.
 ///
-/// Call only after observing that the task completed a sleep and blocked on a semaphore. This
-/// simulates timer work extracted before cancellation that executes after task reuse. It does not
-/// release a semaphore permit, and a semaphore acquisition must remain pending after this wake.
+/// Call after the task has completed a sleep and blocked on a semaphore. The callback uses the
+/// same timer generation, so the regression checks that the task state alone rejects the wake.
 pub fn wake_from_stale_sleep_timer(task: task::TaskRef) {
     task::wake_from_stale_sleep_timer(task);
 }
@@ -320,11 +319,12 @@ pub fn current_stack_start() -> VirtAddr {
     task::current_task().unwrap().stack_start()
 }
 
-/// Reports whether a reader's stack is still used by an execution continuation.
+/// Reports whether a CPU may be using the task's stack.
 ///
-/// The incoming scheduler clears this marker only after moving to a different stack.
-pub fn task_stack_current(task: &task::TaskRef) -> bool {
-    task.is_current()
+/// A task can finish before the CPU switches away from its stack, so this may still
+/// return true after joining the task.
+pub fn task_stack_in_use(task: &task::TaskRef) -> bool {
+    task.stack_in_use()
 }
 
 /// Returns a retained reader's usable stack start.

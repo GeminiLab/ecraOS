@@ -22,8 +22,9 @@ The repository has three independent Cargo workspaces: the root kernel workspace
   - `ecraldr/ecraldr-aarch64-linux` - The current AArch64 Linux-image loader.
   - `ecraldr/ecraldr_build_rs` - An excluded standalone loader build helper.
 - `smoke-apps/` - A Cargo workspace for the independent kernel binaries:
-  `default`, `ipi`, `sync-preemption`, and `sleep-join`. Shared dependencies,
-  and the lockfile are defined at the workspace root.
+  `default`, `irq-nesting`, `ipi`, `sleep-join`, `sync-preemption`, `sync-regressions`, `task-scheduler`, `task-domain-join`,
+  `task-condvar`, `task-exclusive`, `task-runqueue`, `task-priority`, `task-wait`, and
+  `tlb-shootdown`. Shared dependencies and the lockfile are defined at the workspace root.
 - `xtask/` - A standalone host-side Cargo task runner excluded from the kernel
   workspace.
 
@@ -90,6 +91,12 @@ cargo xtask qemu
 # Build and run another independent application
 cargo xtask qemu --crate smoke-apps/sleep-join
 
+# Run the task completion and join example
+cargo xtask qemu --crate smoke-apps/task-wait
+
+# Run the custom scheduler example
+cargo xtask qemu --crate smoke-apps/task-scheduler --cpus 1,4
+
 # Clean build then run
 cargo xtask qemu --clean
 
@@ -138,14 +145,16 @@ Cleaning is scoped to the selected guest target so shared directories retain
 QEMU logs and host-side xtask artifacts. It removes that target's subdirectory
 in each Cargo artifact root, while retaining host build-script and proc-macro caches.
 
-Run `scripts/test-matrix.sh` for all three smoke applications across the three
-architectures, debug/release profiles, and single/multiple CPUs. The short
-wrapper uses qemu vectors and accepts `CRATE` and `MATRIX_TIMEOUT_SEC` overrides.
-CI expresses the same 36 combinations in a GitHub Actions matrix and invokes
-qemu once per job. A separate `rustsbi-tests` CI job builds the pinned RustSBI
-firmware once and uses xtask's QEMU vectors to run all three applications with
-debug/release profiles and 1/4 CPUs, covering 12 additional RISC-V combinations.
-It uploads firmware build and QEMU logs even when a step fails.
+Run `scripts/test-matrix.sh` for the `default`, `irq-nesting`, `sync-preemption`, `sleep-join`,
+`task-scheduler`, `task-domain-join`, `task-condvar`, `task-exclusive`, `task-runqueue`,
+`task-priority`, and `task-wait` smoke applications across three architectures, debug/release
+profiles, and single/multiple CPUs. The wrapper uses qemu vectors and accepts
+`CRATE` and `MATRIX_TIMEOUT_SEC` overrides. CI expresses the same 132 combinations
+in a GitHub Actions matrix and invokes qemu once per job. A separate
+`rustsbi-tests` CI job builds the pinned RustSBI firmware once and uses xtask's
+QEMU vectors to run these eleven applications with debug/release profiles and 1/4
+CPUs, covering 44 additional RISC-V combinations. It uploads firmware build and
+QEMU logs even when a step fails.
 There is no test-matrix xtask command.
 
 ### Fmt and Clippy

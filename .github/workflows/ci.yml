@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        smoke: [default, sync-preemption, sleep-join]
+        smoke: [default, irq-nesting, sync-preemption, sleep-join, task-domain-join, task-condvar, task-exclusive, task-runqueue, task-priority, task-wait, task-scheduler]
         machine:
           - { arch: x86_64, target: x86_64-unknown-none }
           - { arch: riscv64, target: riscv64gc-unknown-none-elf }
@@ -137,7 +137,7 @@ jobs:
       - name: Run RustSBI QEMU tests
         run: >-
           cargo xtask qemu
-          --crate smoke-apps/default,smoke-apps/sync-preemption,smoke-apps/sleep-join
+          --crate smoke-apps/default,smoke-apps/irq-nesting,smoke-apps/sync-preemption,smoke-apps/sleep-join,smoke-apps/task-domain-join,smoke-apps/task-condvar,smoke-apps/task-exclusive,smoke-apps/task-runqueue,smoke-apps/task-priority,smoke-apps/task-wait,smoke-apps/task-scheduler
           --target riscv64gc-unknown-none-elf
           --profile debug,release
           --cpus 1,4
@@ -155,9 +155,25 @@ jobs:
               *-default-*)
                 grep -Fq 'Hello, ecraOS App!' "$guest_log" ;;
               *-sync-preemption-*)
-                grep -Fq 'Stage 2B preemption and synchronization smoke passed' "$guest_log" ;;
+                grep -Fq 'Timer preemption example completed' "$guest_log" ;;
+              *-irq-nesting-*)
+                grep -Fq 'IRQ and preemption guards passed' "$guest_log" ;;
               *-sleep-join-*)
                 grep -Fq 'Join task on CPU 0 joined all 4 sleep tasks' "$guest_log" ;;
+              *-task-scheduler-*)
+                grep -Fq 'Custom scheduler example completed' "$guest_log" ;;
+              *-task-wait-*)
+                grep -Fq 'Task completion and join example completed' "$guest_log" ;;
+              *-task-domain-join-*)
+                grep -Fq 'Cross-Domain join example completed' "$guest_log" ;;
+              *-task-condvar-*)
+                grep -Fq 'Condition-variable example completed' "$guest_log" ;;
+              *-task-exclusive-*)
+                grep -Fq 'Exclusive scheduler example completed' "$guest_log" ;;
+              *-task-runqueue-*)
+                grep -Fq 'Per-CPU run queue example completed' "$guest_log" ;;
+              *-task-priority-*)
+                grep -Fq 'Priority scheduler example completed' "$guest_log" ;;
             esac
             if [[ "$guest_log" == *-4.log ]]; then
               for cpu in 1 2 3; do

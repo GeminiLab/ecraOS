@@ -20,18 +20,57 @@ pub struct Task {
 }
 ```
 
+## Describe "what it is"/"what it represents", not "who uses it now"
+
+```rust
+// BAD:
+mod run_queue {
+    //! FIFO storage for schedulers that open and drain CPU-local queues.
+}
+
+// GOOD:
+mod run_queue {
+    //! FIFO task queue with inactive/draining status flag.
+}
+```
+
 ## Do not focus on one scenario only
 
 ```rust
-// Not good:
+// BAD:
 /// A wake changes a waiting state to Runnable exactly once.
 struct TaskLifecycle {
    // fields here
 }
 
-// Good:
+// GOOD:
 /// The lifecycle state of a [`Task`], expected to be protected by a lock.
 struct TaskLifecycle {
    // fields here
+}
+```
+
+## Do not add non-related and distractive information
+
+```rust
+// BAD:
+impl Task {
+    /// Creates a join handle for this task's completion state.
+    ///
+    /// The returned handle does not retain the task stack after task exit.
+    pub(crate) fn join_handle(self: &Arc<Self>) -> JoinHandle {
+        // Function body
+    }
+}
+
+// Good:
+impl Task {
+    /// Creates a join handle for this task's completion state.
+    ///
+    /// The returned handle can only be used once. Use `join` directly or create a separate handle
+    /// every time if you really need to join a task multiple times.
+    pub(crate) fn join_handle(self: &Arc<Self>) -> JoinHandle {
+        // Function body
+    }
 }
 ```

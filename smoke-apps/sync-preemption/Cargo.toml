@@ -4,6 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ecraos = { workspace = true, features = ["foundation-test"] }
-exspin = { path = "../../exspin" }
+ecraos = { workspace = true }
 log = { workspace = true }

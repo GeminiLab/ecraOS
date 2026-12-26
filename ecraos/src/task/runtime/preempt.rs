@@ -7,13 +7,15 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use expercpu::def_percpu;
 
-use crate::trap::ipi;
+use crate::{mp::LogicalCpuId, trap::ipi};
 
-/// Per-CPU preemption nesting depth.
+use super::current_task_ref;
+
+/// Number of active preemption disables on this CPU.
 ///
-/// Kernel guards balance this counter around task migration boundaries.
+/// A nonzero count prevents a task switch at interrupt exit.
 #[def_percpu]
-static PREEMPT_DEPTH: usize = 0;
+static PREEMPT_DISABLE_DEPTH: usize = 0;
 
 /// Per-CPU deferred scheduling request.
 ///
@@ -23,41 +25,30 @@ static RESCHEDULE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// A guard that defers preemption until dropped.
 ///
-/// Interrupt delivery remains enabled so common IPI handlers can progress.
+/// Leaves the local interrupt state unchanged. Dropping it restores the previous preemption depth.
+#[must_use = "dropping the guard restores the previous preemption depth"]
 pub struct RescheduleGuard {
-    /// The balanced kernel preemption guard.
-    ///
-    /// Destruction restores the caller's prior nesting depth.
-    inner: kernel_guard::NoPreempt,
+    /// The guard that balances the current CPU's preemption depth on drop.
+    _inner: kernel_guard::NoPreempt,
 }
 
+/// Construction of a guard that defers preemption.
 impl RescheduleGuard {
     /// Disables preemption on the current CPU.
     ///
     /// Local interrupts retain their current state.
     pub fn new() -> Self {
         Self {
-            // Destruction restores the caller's prior nesting depth.
-            inner: kernel_guard::NoPreempt::new(),
+            _inner: kernel_guard::NoPreempt::new(),
         }
     }
 }
 
+/// Default construction of a preemption guard.
 impl Default for RescheduleGuard {
-    /// Creates a preemption guard with its standard constructor.
-    ///
-    /// Default construction follows the same balanced nesting contract.
+    /// Disables preemption without changing the local interrupt state.
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Drop for RescheduleGuard {
-    /// Re-enables preemption and preserves any deferred request.
-    ///
-    /// Switching occurs only at an explicit safe point.
-    fn drop(&mut self) {
-        let _ = &self.inner;
     }
 }
 
@@ -68,7 +59,7 @@ pub fn disable_preempt() {
     // SAFETY: KernelGuardIf invokes this before a guard can permit scheduler migration. Raw
     // per-CPU access avoids recursively acquiring NoPreempt through generated helpers.
     unsafe {
-        let depth = PREEMPT_DEPTH.current_ref_mut_raw();
+        let depth = PREEMPT_DISABLE_DEPTH.current_ref_mut_raw();
         *depth = depth.checked_add(1).expect("preemption depth overflow");
     }
 }
@@ -80,7 +71,7 @@ pub fn enable_preempt() {
     // SAFETY: KernelGuardIf invokes this while its matching NoPreempt guard is being released.
     // Raw access avoids recursively reacquiring the same guard.
     unsafe {
-        let depth = PREEMPT_DEPTH.current_ref_mut_raw();
+        let depth = PREEMPT_DISABLE_DEPTH.current_ref_mut_raw();
         *depth = depth.checked_sub(1).expect("preemption depth underflow");
     }
 }
@@ -90,7 +81,7 @@ pub fn enable_preempt() {
 /// Task-context blocking requires both zero nesting and enabled local interrupts.
 pub fn can_schedule_now() -> bool {
     // SAFETY: This is a diagnostic safe-point check and callers already serialize task state.
-    (unsafe { *PREEMPT_DEPTH.current_ref_raw() == 0 }) && exarch::trap::local_enabled()
+    (unsafe { *PREEMPT_DISABLE_DEPTH.current_ref_raw() == 0 }) && exarch::trap::local_enabled()
 }
 
 /// Returns whether an interrupt-exit scheduling point may preempt the local task.
@@ -101,15 +92,15 @@ pub fn can_schedule_now() -> bool {
 pub fn can_preempt_from_interrupt() -> bool {
     // SAFETY: The interrupt-exit hook reads only its local per-CPU nesting counter before deciding
     // whether to consume a deferred request.
-    unsafe { *PREEMPT_DEPTH.current_ref_raw() == 0 }
+    unsafe { *PREEMPT_DISABLE_DEPTH.current_ref_raw() == 0 }
 }
 
 /// Requests a local reschedule at the next safe point.
 ///
 /// The software reason handler publishes intent without acquiring scheduler queue locks.
 pub fn request_reschedule() {
-    // SAFETY: Queue publication precedes this Release store. Only the owning CPU writes this per-CPU bit.
-    // Remote producers publish the common Reschedule reason instead.
+    // SAFETY: The shared reference is to an atomic in an initialized per-CPU area. Remote
+    // producers send the Reschedule IPI rather than borrowing another CPU's slot.
     unsafe {
         RESCHEDULE_PENDING
             .current_ref_raw()
@@ -120,7 +111,7 @@ pub fn request_reschedule() {
 /// Requests scheduling on the queue's selected logical CPU.
 ///
 /// Producers call this after queue publication and after releasing all queue and domain locks.
-pub(crate) fn request_reschedule_on(target: crate::mp::LogicalCpuId) -> Result<(), ipi::IpiError> {
+pub fn request_reschedule_on(target: LogicalCpuId) -> Result<(), ipi::IpiError> {
     let _guard = kernel_guard::NoPreempt::new();
     if target == crate::mp::current_cpu_id() {
         request_reschedule();
@@ -134,10 +125,10 @@ pub(crate) fn request_reschedule_on(target: crate::mp::LogicalCpuId) -> Result<(
 ///
 /// A cooperative task has no timer slice and cannot become interrupt-preemptible.
 pub fn timer_tick() {
-    let Some(task) = super::scheduler::current_task_ref() else {
+    let Some(task) = current_task_ref() else {
         return;
     };
-    if task.account_tick() {
+    if task.decrement_slice() {
         request_reschedule();
     }
 }
@@ -170,14 +161,13 @@ pub(super) fn take_reschedule_request_if(permitted: bool) -> bool {
 /// The value describes only the executing CPU.
 pub fn depth() -> usize {
     // SAFETY: Callers use this only as a local diagnostic snapshot.
-    unsafe { *PREEMPT_DEPTH.current_ref_raw() }
+    unsafe { *PREEMPT_DISABLE_DEPTH.current_ref_raw() }
 }
 
-/// Local request and guard tests.
-///
-/// Host per-CPU storage verifies balanced nesting and one-shot pending consumption.
 #[cfg(test)]
 mod tests {
+    //! Preemption depth and deferred requests on the host per-CPU backend.
+
     use super::{
         can_schedule_now, disable_preempt, enable_preempt, request_reschedule,
         take_reschedule_request,
@@ -202,6 +192,7 @@ mod tests {
         assert!(!can_schedule_now());
         enable_preempt();
     }
+
     /// Preserves pending intent when interrupt-exit policy defers consumption.
     ///
     /// A later permitted safe point consumes the exact same request once.

@@ -98,6 +98,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
 
 [[package]]
+name = "cpumask"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe4266f1bd910c087ff8c7848882217b2b079742877b21d29614c11c16087d70"
+dependencies = [
+ "bitmaps",
+]
+
+[[package]]
 name = "crate_interface"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -152,6 +161,7 @@ name = "ecraos"
 version = "0.1.0"
 dependencies = [
  "bitmaps",
+ "cpumask",
  "crate_interface",
  "ecraldr_base",
  "exarch",
@@ -169,6 +179,7 @@ dependencies = [
  "log",
  "memory_addr",
  "memory_range_set",
+ "nonmax",
  "semantic_types",
  "size_disp",
  "target-triple",
@@ -345,6 +356,16 @@ name = "ipi"
 version = "0.1.0"
 dependencies = [
  "ecraos",
+ "log",
+]
+
+[[package]]
+name = "irq-nesting"
+version = "0.1.0"
+dependencies = [
+ "ecraos",
+ "exspin",
+ "log",
 ]
 
 [[package]]
@@ -438,6 +459,12 @@ checksum = "f87ad3b7b7bcf5da525c22221e3eb3a020cd68b2d55ae62f629c15e8bc3bd56e"
 dependencies = [
  "paste",
 ]
+
+[[package]]
+name = "nonmax"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
 
 [[package]]
 name = "num-derive"
@@ -680,7 +707,14 @@ name = "sync-preemption"
 version = "0.1.0"
 dependencies = [
  "ecraos",
- "exspin",
+ "log",
+]
+
+[[package]]
+name = "sync-regressions"
+version = "0.1.0"
+dependencies = [
+ "ecraos",
  "log",
 ]
 
@@ -689,6 +723,62 @@ name = "target-triple"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3a6bfce3d99adfa72d24750a61f782f3036a81e7f86d8841ee1326deaebd171"
+
+[[package]]
+name = "task-condvar"
+version = "0.1.0"
+dependencies = [
+ "ecraos",
+ "log",
+]
+
+[[package]]
+name = "task-domain-join"
+version = "0.1.0"
+dependencies = [
+ "ecraos",
+ "log",
+]
+
+[[package]]
+name = "task-exclusive"
+version = "0.1.0"
+dependencies = [
+ "ecraos",
+ "log",
+]
+
+[[package]]
+name = "task-priority"
+version = "0.1.0"
+dependencies = [
+ "ecraos",
+ "log",
+]
+
+[[package]]
+name = "task-runqueue"
+version = "0.1.0"
+dependencies = [
+ "ecraos",
+ "log",
+]
+
+[[package]]
+name = "task-scheduler"
+version = "0.1.0"
+dependencies = [
+ "ecraos",
+ "log",
+]
+
+[[package]]
+name = "task-wait"
+version = "0.1.0"
+dependencies = [
+ "ecraos",
+ "log",
+]
 
 [[package]]
 name = "thiserror"
@@ -715,6 +805,7 @@ name = "tlb-shootdown"
 version = "0.1.0"
 dependencies = [
  "ecraos",
+ "log",
 ]
 
 [[package]]

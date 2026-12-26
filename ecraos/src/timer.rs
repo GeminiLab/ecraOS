@@ -20,6 +20,9 @@ pub const TIMER_EVENT_HZ: u64 = 100;
 /// This is exact because one second is divisible by [`TIMER_EVENT_HZ`].
 const PERIODIC_INTERVAL_NANOS: u64 = 1_000_000_000 / TIMER_EVENT_HZ;
 
+/// The interval requested between periodic timer events.
+pub const PERIODIC_INTERVAL: Duration = Duration::from_nanos(PERIODIC_INTERVAL_NANOS);
+
 /// The next deadline to program on the current hart.
 ///
 /// Zero means this hart has not yet seeded its periodic schedule.
