@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_CPU_NUM"],"enum":["DomainError","DomainLifecycle","DomainPolicy"],"fn":["create_domain","create_domain_with_scheduler","destroy_domain","lookup_domain"],"struct":["CpuMask","DomainId","SchedulingDomain"],"type":["DomainRef"]};

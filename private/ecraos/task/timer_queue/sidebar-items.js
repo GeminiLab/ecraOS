@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"fn":["saturating_deadline"],"struct":["TimerEntry","TimerQueue"]};

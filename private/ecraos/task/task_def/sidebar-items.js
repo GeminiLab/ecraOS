@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["task_trampoline"],"mod":["state","time_slice"],"struct":["Completion","JoinHandle","Task","TaskId"],"type":["TaskBody","TaskRef","WeakTaskRef"]};

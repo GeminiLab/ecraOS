@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["EnqueueReason","ScheduleDecision","ScheduleError","ScheduleRequest","SchedulerError"],"struct":["ExclusiveScheduler","FifoScheduler","PerCpuFifoScheduler","PriorityScheduler","SchedTask"],"trait":["Scheduler"],"type":["SchedulerTaskData"]};
